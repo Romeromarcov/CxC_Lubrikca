@@ -1278,7 +1278,13 @@ class PostgresRepository(Repository):
                 conn.execute(
                     update(t.exclusiones)
                     .where(t.exclusiones.c.id == existing.id)
-                    .values(activo=rule.activo)
+                    .values(
+                        regla_tipo_a=rule.regla_tipo_a,
+                        regla_tipo_b=rule.regla_tipo_b,
+                        activo=rule.activo,
+                        modo_resolucion=getattr(rule, "modo_resolucion", "mayor_monto")
+                        or "mayor_monto",
+                    )
                 )
             else:
                 conn.execute(
@@ -1286,8 +1292,28 @@ class PostgresRepository(Repository):
                         regla_tipo_a=rule.regla_tipo_a,
                         regla_tipo_b=rule.regla_tipo_b,
                         activo=rule.activo,
+                        modo_resolucion=getattr(rule, "modo_resolucion", "mayor_monto")
+                        or "mayor_monto",
                     )
                 )
+
+    def delete_exclusion(self, regla_tipo_a: str, regla_tipo_b: str) -> bool:
+        with self._engine.begin() as conn:
+            res = conn.execute(
+                delete(t.exclusiones).where(
+                    or_(
+                        and_(
+                            t.exclusiones.c.regla_tipo_a == regla_tipo_a,
+                            t.exclusiones.c.regla_tipo_b == regla_tipo_b,
+                        ),
+                        and_(
+                            t.exclusiones.c.regla_tipo_a == regla_tipo_b,
+                            t.exclusiones.c.regla_tipo_b == regla_tipo_a,
+                        ),
+                    )
+                )
+            )
+            return bool(res.rowcount)
 
     # --- Bandeja de facturación (salida del motor) ---------------------------
     def upsert_bandeja(self, fila: BandejaFacturacion) -> None:
@@ -1719,6 +1745,16 @@ def _row_to_pronto_pago(r: Any) -> DescuentoProntoPago:
         pago_previo_moneda=getattr(r, "pago_previo_moneda", "cualquiera") or "cualquiera",
         aplica_a=r.aplica_a,
         descripcion=r.descripcion,
+        min_unidades=getattr(r, "min_unidades", None) or Decimal("0"),
+        max_unidades=getattr(r, "max_unidades", None) or Decimal("999999"),
+        monto_fijo=getattr(r, "monto_fijo", None) or Decimal("0"),
+        etiqueta=getattr(r, "etiqueta", "") or "",
+        ventana_dias_tipo=getattr(r, "ventana_dias_tipo", "calendario") or "calendario",
+        productos_excluidos=getattr(r, "productos_excluidos", "") or "",
+        segmento_cliente=getattr(r, "segmento_cliente", "*") or "*",
+        exige_sin_mora=bool(getattr(r, "exige_sin_mora", False)),
+        exige_sin_huerfanos=bool(getattr(r, "exige_sin_huerfanos", False)),
+        tope_usd=getattr(r, "tope_usd", None) or Decimal("0"),
     )
 
 
@@ -1731,6 +1767,7 @@ def _row_to_volumen(r: Any) -> DescuentoVolumen:
         min_unidades=r.min_unidades,
         max_unidades=r.max_unidades,
         unidad_medida=r.unidad_medida,
+        tipo_beneficio=getattr(r, "tipo_beneficio", "descuento") or "descuento",
         tipo_evaluacion=r.tipo_evaluacion,
         dias_evaluacion=r.dias_evaluacion,
         vigencia_desde=r.vigencia_desde,
@@ -1743,6 +1780,20 @@ def _row_to_volumen(r: Any) -> DescuentoVolumen:
         pago_previo_moneda=getattr(r, "pago_previo_moneda", "cualquiera") or "cualquiera",
         aplica_a=r.aplica_a,
         descripcion=r.descripcion,
+        monto_fijo=getattr(r, "monto_fijo", None) or Decimal("0"),
+        etiqueta=getattr(r, "etiqueta", "") or "",
+        ventana_pago_tipo=getattr(r, "ventana_pago_tipo", "no_aplica") or "no_aplica",
+        ventana_pago_dias=int(getattr(r, "ventana_pago_dias", 0) or 0),
+        ventana_dias_tipo=getattr(r, "ventana_dias_tipo", "calendario") or "calendario",
+        monedas_aplicables=getattr(r, "monedas_aplicables", "*") or "*",
+        filtro_historial=getattr(r, "filtro_historial", "todas") or "todas",
+        categorias_descuento=getattr(r, "categorias_descuento", "") or "",
+        modo_desempate=getattr(r, "modo_desempate", "mayor_pct") or "mayor_pct",
+        productos_excluidos=getattr(r, "productos_excluidos", "") or "",
+        segmento_cliente=getattr(r, "segmento_cliente", "*") or "*",
+        exige_sin_mora=bool(getattr(r, "exige_sin_mora", False)),
+        exige_sin_huerfanos=bool(getattr(r, "exige_sin_huerfanos", False)),
+        tope_usd=getattr(r, "tope_usd", None) or Decimal("0"),
     )
 
 
@@ -1768,6 +1819,16 @@ def _row_to_recompra(r: Any) -> DescuentoRecompra:
         descripcion=r.descripcion,
         ventana_pago_tipo=r.ventana_pago_tipo,
         ventana_pago_dias=r.ventana_pago_dias,
+        monto_fijo=getattr(r, "monto_fijo", None) or Decimal("0"),
+        etiqueta=getattr(r, "etiqueta", "") or "",
+        ventana_dias_tipo=getattr(r, "ventana_dias_tipo", "calendario") or "calendario",
+        dias_max_post_pago=int(getattr(r, "dias_max_post_pago", 0) or 0),
+        monedas_aplicables=getattr(r, "monedas_aplicables", "*") or "*",
+        productos_excluidos=getattr(r, "productos_excluidos", "") or "",
+        segmento_cliente=getattr(r, "segmento_cliente", "*") or "*",
+        exige_sin_mora=bool(getattr(r, "exige_sin_mora", False)),
+        exige_sin_huerfanos=bool(getattr(r, "exige_sin_huerfanos", False)),
+        tope_usd=getattr(r, "tope_usd", None) or Decimal("0"),
     )
 
 
@@ -1792,6 +1853,8 @@ def _row_to_diferencial(r: Any) -> DescuentoDiferencialCambiario:
         pago_previo_moneda=getattr(r, "pago_previo_moneda", "cualquiera") or "cualquiera",
         aplica_a=r.aplica_a,
         descripcion=r.descripcion,
+        etiqueta=getattr(r, "etiqueta", "") or "",
+        tope_usd=getattr(r, "tope_usd", None) or Decimal("0"),
     )
 
 
@@ -1843,6 +1906,16 @@ def _row_to_producto(r: Any) -> DescuentoProducto:
         pago_previo_moneda=getattr(r, "pago_previo_moneda", "cualquiera") or "cualquiera",
         aplica_a=r.aplica_a,
         descripcion=r.descripcion,
+        monto_fijo=getattr(r, "monto_fijo", None) or Decimal("0"),
+        etiqueta=getattr(r, "etiqueta", "") or "",
+        ventana_pago_tipo=getattr(r, "ventana_pago_tipo", "no_aplica") or "no_aplica",
+        ventana_pago_dias=int(getattr(r, "ventana_pago_dias", 0) or 0),
+        ventana_dias_tipo=getattr(r, "ventana_dias_tipo", "calendario") or "calendario",
+        productos_excluidos=getattr(r, "productos_excluidos", "") or "",
+        segmento_cliente=getattr(r, "segmento_cliente", "*") or "*",
+        exige_sin_mora=bool(getattr(r, "exige_sin_mora", False)),
+        exige_sin_huerfanos=bool(getattr(r, "exige_sin_huerfanos", False)),
+        tope_usd=getattr(r, "tope_usd", None) or Decimal("0"),
     )
 
 
@@ -1886,6 +1959,19 @@ def _row_to_promocion(r: Any) -> PromocionPrimeraCompra:
         pago_previo_moneda=getattr(r, "pago_previo_moneda", "cualquiera") or "cualquiera",
         aplica_a=r.aplica_a,
         descripcion=r.descripcion,
+        etiqueta=getattr(r, "etiqueta", "") or "",
+        ciclo_cliente=getattr(r, "ciclo_cliente", "") or "",
+        modo_escalado=getattr(r, "modo_escalado", "fijo") or "fijo",
+        tope_unidades_regalo=getattr(r, "tope_unidades_regalo", None) or Decimal("0"),
+        ventana_pago_tipo=getattr(r, "ventana_pago_tipo", "no_aplica") or "no_aplica",
+        ventana_pago_dias=int(getattr(r, "ventana_pago_dias", 0) or 0),
+        ventana_dias_tipo=getattr(r, "ventana_dias_tipo", "calendario") or "calendario",
+        monedas_aplicables=getattr(r, "monedas_aplicables", "*") or "*",
+        productos_excluidos=getattr(r, "productos_excluidos", "") or "",
+        segmento_cliente=getattr(r, "segmento_cliente", "*") or "*",
+        exige_sin_mora=bool(getattr(r, "exige_sin_mora", False)),
+        exige_sin_huerfanos=bool(getattr(r, "exige_sin_huerfanos", False)),
+        tope_usd=getattr(r, "tope_usd", None) or Decimal("0"),
     )
 
 
@@ -1895,7 +1981,10 @@ def _row_to_feriado(r: Any) -> Feriado:
 
 def _row_to_exclusion(r: Any) -> ExclusionRegla:
     return ExclusionRegla(
-        regla_tipo_a=r.regla_tipo_a, regla_tipo_b=r.regla_tipo_b, activo=r.activo
+        regla_tipo_a=r.regla_tipo_a,
+        regla_tipo_b=r.regla_tipo_b,
+        activo=r.activo,
+        modo_resolucion=getattr(r, "modo_resolucion", "mayor_monto") or "mayor_monto",
     )
 
 

@@ -34,15 +34,77 @@ def _vigente(
 def _especificidad(regla: DescuentoMarcaCategoria) -> int:
     """Prioridad de comodines: marca exacta pesa más que categoría exacta.
 
-    (marca exacta, categoría exacta) = 3 > (marca exacta, '*') = 2 >
-    ('*', categoría exacta) = 1 > ('*', '*') = 0.
+    Además, una presentación/subcategoría concreta (ej. PAILA o TAMBOR) pesa
+    más que la categoría madre genérica (INDUSTRIAL o COMERCIAL).
     """
     score = 0
     if regla.marca != "*":
-        score += 2
+        score += 3
     if regla.categoria != "*":
         score += 1
+        if regla.categoria.strip().upper() not in ("COMERCIAL", "INDUSTRIAL"):
+            score += 1
     return score
+
+
+_PRESENTACIONES_INDUSTRIALES = frozenset({"PAILA", "TAMBOR"})
+
+
+def _match_una_categoria(rc: str, tc: str, pres: str, subcat: str) -> bool:
+    if rc == "*":
+        return True
+    if rc == "PAILA":
+        if "TAMBOR" in tc or "TAMBOR" in pres or "TAMBOR" in subcat:
+            return False
+        if "CAJA" in tc or "CAJA" in pres or "COMERCIAL" in tc:
+            return False
+        return (
+            tc == "PAILA"
+            or "PAILA" in tc
+            or pres == "PAILA"
+            or "PAILA" in pres
+            or subcat == "PAILA"
+            or "PAILA" in subcat
+            or (tc == "INDUSTRIAL" and not pres and not subcat)
+        )
+    if rc == "TAMBOR":
+        if "PAILA" in tc or "PAILA" in pres or "PAILA" in subcat:
+            return False
+        if "CAJA" in tc or "CAJA" in pres or "COMERCIAL" in tc:
+            return False
+        return (
+            tc == "TAMBOR"
+            or "TAMBOR" in tc
+            or pres == "TAMBOR"
+            or "TAMBOR" in pres
+            or subcat == "TAMBOR"
+            or "TAMBOR" in subcat
+            or (tc == "INDUSTRIAL" and not pres and not subcat)
+        )
+    if rc == "CAJA":
+        if tc == "CAJA" or "CAJA" in tc or pres == "CAJA" or "CAJA" in pres:
+            return True
+        return (tc == "COMERCIAL" or "COMERCIAL" in tc) and pres not in _PRESENTACIONES_INDUSTRIALES
+    if rc == "COMERCIAL":
+        return (
+            tc in ("CAJA", "COMERCIAL")
+            or "COMERCIAL" in tc
+            or "CAJA" in tc
+            or (pres == "CAJA" and "INDUSTRIAL" not in tc)
+        )
+    if rc == "INDUSTRIAL":
+        return (
+            tc in ("PAILA", "TAMBOR", "INDUSTRIAL")
+            or "INDUSTRIAL" in tc
+            or "PAILA" in tc
+            or "TAMBOR" in tc
+            or pres in _PRESENTACIONES_INDUSTRIALES
+        )
+    return bool(
+        (tc and (rc == tc or rc in tc or tc in rc))
+        or (pres and (rc == pres or rc in pres))
+        or (subcat and (rc == subcat or rc in subcat or subcat in rc))
+    )
 
 
 def _match_categoria(
@@ -54,38 +116,7 @@ def _match_categoria(
     tc = (target_cat or "").strip().upper()
     pres = (presentacion or "").strip().upper()
     subcat = (subcategoria or "").strip().upper()
-    # Nota: los checks de substring de abajo requieren que `tc` (o `subcat`)
-    # sea no-vacío -- "" es substring de cualquier string en Python, así que
-    # sin este guard una línea sin ese dato (ej. sin subcategoría) matcheaba
-    # CUALQUIER regla no-"*" por accidente (bug real encontrado en agosto
-    # 2026 al agregar matching por subcategoría/presentación a Volumen).
-    if (
-        "*" in rcs
-        or (tc and tc in rcs)
-        or (pres and pres in rcs)
-        or (subcat and subcat in rcs)
-        or (tc and any(rc in tc for rc in rcs))
-        or (tc and any(tc in rc for rc in rcs))
-        or (subcat and any(rc in subcat or subcat in rc for rc in rcs))
-    ):
-        return True
-    if any(rc in ("CAJA", "COMERCIAL") for rc in rcs) and (
-        tc in ("CAJA", "COMERCIAL") or "COMERCIAL" in tc or "CAJA" in tc or pres == "CAJA"
-    ):
-        return True
-    if any(rc in ("PAILA", "INDUSTRIAL") for rc in rcs) and (
-        tc in ("PAILA", "INDUSTRIAL") or "INDUSTRIAL" in tc or "PAILA" in tc or pres == "PAILA"
-    ):
-        return True
-    return bool(
-        any(rc in ("TAMBOR", "INDUSTRIAL") for rc in rcs)
-        and (
-            tc in ("TAMBOR", "INDUSTRIAL")
-            or "INDUSTRIAL" in tc
-            or "TAMBOR" in tc
-            or pres == "TAMBOR"
-        )
-    )
+    return any(_match_una_categoria(rc, tc, pres, subcat) for rc in rcs)
 
 
 def _match_marca(regla_marca: str, target_marca: str) -> bool:
@@ -140,6 +171,17 @@ def _excluida_por_moneda(regla_excluidas: str, moneda_pago: str) -> bool:
         return False
     excluidas = [m.strip().upper() for m in str(regla_excluidas).split(",") if m.strip()]
     return moneda_pago.upper() in excluidas
+
+
+def _excluida_por_producto(regla_productos_excluidos: str, producto: str) -> bool:
+    """True si el producto de la línea está en ``productos_excluidos`` de la regla."""
+    if not regla_productos_excluidos or not producto:
+        return False
+    excluidos = [p.strip().upper() for p in str(regla_productos_excluidos).split(",") if p.strip()]
+    if not excluidos:
+        return False
+    prod_u = str(producto).strip().upper()
+    return prod_u in excluidos or any(ex == prod_u for ex in excluidos)
 
 
 def _match_lista(
@@ -222,6 +264,8 @@ def descuento_vigente(
             continue
         if _excluida_por_moneda(getattr(r, "monedas_excluidas", ""), moneda_pago):
             continue
+        if _excluida_por_producto(getattr(r, "productos_excluidos", ""), producto):
+            continue
         if r.monedas_aplicables and r.monedas_aplicables != "*":
             valid_monedas = [
                 m.strip().upper() for m in r.monedas_aplicables.split(",") if m.strip()
@@ -284,6 +328,8 @@ def descuento_producto_vigente(
     fecha: date,
     lista_precios: str = "*",
     moneda_pago: str = "USD",
+    presentacion: str = "",
+    subcategoria: str = "",
     valid_ves: list[str] | None = None,
     valid_usd: list[str] | None = None,
 ) -> DescuentoProducto | None:
@@ -296,13 +342,21 @@ def descuento_producto_vigente(
     for r in reglas:
         if not _match_producto_codigo(r.productos, producto):
             continue
+        if _excluida_por_producto(getattr(r, "productos_excluidos", ""), producto):
+            continue
         if not _match_marca(r.marca, marca):
             continue
-        if not _match_categoria(r.categoria, categoria):
+        if not _match_categoria(r.categoria, categoria, presentacion, subcategoria):
             continue
         if not _vigente(r.vigencia_desde, r.vigencia_hasta, r.activo, fecha):
             continue
         if not _match_lista(r.listas_aplicables, lista_precios, valid_ves, valid_usd):
+            continue
+        if _excluida_por_lista(
+            getattr(r, "listas_excluidas", ""), lista_precios, valid_ves, valid_usd
+        ):
+            continue
+        if _excluida_por_moneda(getattr(r, "monedas_excluidas", ""), moneda_pago):
             continue
         if r.monedas_aplicables and r.monedas_aplicables != "*":
             valid_monedas = [

@@ -516,6 +516,9 @@ class Repository(ABC):
     @abstractmethod
     def save_exclusion(self, rule: ExclusionRegla) -> None: ...
 
+    def delete_exclusion(self, regla_tipo_a: str, regla_tipo_b: str) -> bool:
+        return False
+
     # --- Bandeja de facturación (salida del motor) ---------------------------
     @abstractmethod
     def upsert_bandeja(self, fila: BandejaFacturacion) -> None: ...
@@ -1029,6 +1032,15 @@ class InMemoryRepository(Repository):
                 self._exclusiones[i] = rule
                 return
         self._exclusiones.append(rule)
+
+    def delete_exclusion(self, regla_tipo_a: str, regla_tipo_b: str) -> bool:
+        for i, r in enumerate(self._exclusiones):
+            if (r.regla_tipo_a == regla_tipo_a and r.regla_tipo_b == regla_tipo_b) or (
+                r.regla_tipo_a == regla_tipo_b and r.regla_tipo_b == regla_tipo_a
+            ):
+                del self._exclusiones[i]
+                return True
+        return False
 
     # --- Bandeja -------------------------------------------------------------
     def upsert_bandeja(self, fila: BandejaFacturacion) -> None:

@@ -49,7 +49,7 @@ logger = logging.getLogger("cxc.engine")
 #
 # Súbela cuando cambie QUÉ se guarda del cálculo, no cuando cambie el
 # monto -- eso ya lo cubren las líneas y la lista.
-VERSION_DESGLOSE_MOTOR = "8"
+VERSION_DESGLOSE_MOTOR = "9"
 
 
 def _huella_de_abonos(vinculaciones: list[Vinculacion], orden: OrdenVenta) -> str:
@@ -403,12 +403,16 @@ class EngineRunner:
             else []
         )
 
-        # Volumen "acumulado" (ver LineaOrden/discounts.py): líneas de las
-        # DEMÁS órdenes del mismo cliente, para sumar litros/cajas dentro de
-        # la ventana de cada regla "acumulado". Acotado al cliente (no un
-        # full-scan de líneas) -- reutiliza `todas_ordenes` ya cargado.
+        # Volumen "acumulado" / "mes_calendario": líneas de las DEMÁS órdenes
+        # del mismo cliente, más estado de cartera/segmento y empaque Paleta.
         historial_cliente_lineas: list[tuple[OrdenVenta, list[LineaOrden]]] = []
+        ordenes_pagadas_ids: set[str] = set()
+        cliente_tiene_mora = False
         try:
+            from datetime import timedelta
+
+            from .equivalents import congelar_en_vinculacion, valor_pagado_usd
+
             for o in todas_ordenes:
                 if o.cliente_id != orden.cliente_id or o.so_id == orden.so_id:
                     continue
@@ -418,8 +422,55 @@ class EngineRunner:
                     else self._repo.lineas_de_orden(o.so_id)
                 )
                 historial_cliente_lineas.append((o, o_lineas))
+                vincs_o = [
+                    v
+                    for v in self._repo.vinculaciones_de_orden(o.so_id)
+                    if v.estado == EstadoVinculacion.CONCILIADO
+                ]
+                for vo in vincs_o:
+                    congelar_en_vinculacion(vo)
+                pagado_o = valor_pagado_usd(vincs_o) if vincs_o else Decimal("0")
+                obj_t = _objetivo_teorico(self._repo, o, valid_usd)
+                obj_o = min(o.monto_total, obj_t) if obj_t is not None else o.monto_total
+                esta_pagada = obj_o <= Decimal("0") or pagado_o >= obj_o - Decimal("0.01")
+                if esta_pagada:
+                    ordenes_pagadas_ids.add(o.so_id)
+                else:
+                    ancla_v = o.fecha_entrega or o.fecha
+                    venc_o = ancla_v + timedelta(days=int(o.dias_credito or 0))
+                    if venc_o < fecha_calculo and str(o.estado_orden or "").lower() != "cancel":
+                        cliente_tiene_mora = True
         except Exception as e:
             logger.warning("Error al leer historial de volumen del cliente: %s", e)
+
+        cliente_es_industrial = False
+        try:
+            for cl_row in self._repo.all_clasificaciones_clientes():
+                if str(cl_row.get("cliente_id", "")) == str(orden.cliente_id) and (
+                    str(cl_row.get("es_industrial", "false")).strip().lower() == "true"
+                ):
+                    cliente_es_industrial = True
+                    break
+            if not cliente_es_industrial and orden.vendedor_email:
+                vend_lc = orden.vendedor_email.strip().lower()
+                for v_row in self._repo.all_vendedores():
+                    if str(v_row.get("vendedor_email", "")).strip().lower() == vend_lc and (
+                        str(v_row.get("es_industrial", "false")).strip().lower() == "true"
+                    ):
+                        cliente_es_industrial = True
+                        break
+        except Exception:
+            pass
+
+        paletas_por_producto: dict[str, Decimal] = {}
+        try:
+            for p_cat in self._repo.all_catalogo():
+                if p_cat.unidades_por_paleta > Decimal("0"):
+                    paletas_por_producto[str(p_cat.producto_id)] = p_cat.unidades_por_paleta
+                    if p_cat.codigo:
+                        paletas_por_producto[str(p_cat.codigo)] = p_cat.unidades_por_paleta
+        except Exception:
+            pass
 
         inputs = EngineInputs(
             orden=orden,
@@ -451,6 +502,10 @@ class EngineRunner:
             orden_anterior_cliente_vincs=orden_anterior_cliente_vincs,
             historial_cliente_lineas=historial_cliente_lineas,
             retencion_iva_fraccion=self._retencion_iva_fraccion(orden.cliente_id),
+            cliente_es_industrial=cliente_es_industrial,
+            cliente_tiene_mora=cliente_tiene_mora,
+            ordenes_pagadas_ids=ordenes_pagadas_ids,
+            paletas_por_producto=paletas_por_producto,
         )
         return inputs
 

@@ -489,6 +489,7 @@ def exclusion_to_row(exc: ExclusionRegla) -> Row:
         "regla_tipo_a": exc.regla_tipo_a,
         "regla_tipo_b": exc.regla_tipo_b,
         "activo": s_bool(exc.activo),
+        "modo_resolucion": getattr(exc, "modo_resolucion", "mayor_monto") or "mayor_monto",
     }
 
 
@@ -497,6 +498,7 @@ def exclusion_from_row(r: Mapping[str, str]) -> ExclusionRegla:
         regla_tipo_a=r["regla_tipo_a"],
         regla_tipo_b=r["regla_tipo_b"],
         activo=p_bool(r.get("activo", "TRUE")),
+        modo_resolucion=r.get("modo_resolucion", "mayor_monto") or "mayor_monto",
     )
 
 

@@ -75,6 +75,9 @@ SIN_LLAMADOR_A_PROPOSITO: dict[str, str] = {
     "effective_dating.py::regla_recurrencia_vigente": (
         "elige la regla de recurrencia por fecha, y la llama el motor de descuentos"
     ),
+    "effective_dating.py::descuento_producto_vigente": (
+        "elige la regla de producto por fecha y especificidad; la consume discounts.py"
+    ),
     "equivalents.py::congelar_en_vinculacion": "camino del motor, no del endpoint",
     "equivalents.py::es_ruta_bcv_pura": (
         "clasifica la ruta de pago, y la consume el cálculo de equivalentes"

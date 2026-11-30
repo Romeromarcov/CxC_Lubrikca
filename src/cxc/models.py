@@ -335,7 +335,12 @@ class LineaOrden:
         por categoría (Comercial -> "CAJA", Industrial -> "PAILA")."""
         if self.presentacion_odoo:
             return self.presentacion_odoo
-        return "CAJA" if str(self.categoria).upper() == "COMERCIAL" else "PAILA"
+        cat_u = str(self.categoria or "").strip().upper()
+        if cat_u in ("COMERCIAL", "CAJA") or "CAJA" in cat_u or "COMERCIAL" in cat_u:
+            return "CAJA"
+        if cat_u == "TAMBOR" or "TAMBOR" in cat_u:
+            return "TAMBOR"
+        return "PAILA"
 
     @property
     def categoria_madre(self) -> str:
@@ -426,6 +431,16 @@ class DescuentoProntoPago:
     # sobre el subtotal completo de la orden) -- ver engine/discounts.py.
     aplica_a: str = "linea"
     descripcion: str = ""
+    min_unidades: Decimal = Decimal("0")
+    max_unidades: Decimal = Decimal("999999")
+    monto_fijo: Decimal = Decimal("0")
+    etiqueta: str = ""
+    ventana_dias_tipo: str = "calendario"
+    productos_excluidos: str = ""
+    segmento_cliente: str = "*"
+    exige_sin_mora: bool = False
+    exige_sin_huerfanos: bool = False
+    tope_usd: Decimal = Decimal("0")
 
 
 # Legacy Alias for backward compatibility
@@ -450,7 +465,7 @@ class DescuentoVolumen:
     max_unidades: Decimal = Decimal("999999")
     unidad_medida: str = "UNIDADES"
     tipo_beneficio: str = "descuento"
-    tipo_evaluacion: str = "orden"  # "orden" o "acumulado"
+    tipo_evaluacion: str = "orden"  # "orden", "acumulado" o "mes_calendario"
     dias_evaluacion: int = 30  # días para acumulado (0 = histórico total)
     vigencia_desde: date = date(2026, 1, 1)
     vigencia_hasta: date | None = None
@@ -466,13 +481,27 @@ class DescuentoVolumen:
     pago_previo_moneda: str = "cualquiera"
     aplica_a: str = "linea"
     descripcion: str = ""
+    monto_fijo: Decimal = Decimal("0")
+    etiqueta: str = ""
+    ventana_pago_tipo: str = "no_aplica"
+    ventana_pago_dias: int = 0
+    ventana_dias_tipo: str = "calendario"
+    monedas_aplicables: str = "*"
+    filtro_historial: str = "todas"
+    categorias_descuento: str = ""
+    modo_desempate: str = "mayor_pct"
+    productos_excluidos: str = ""
+    segmento_cliente: str = "*"
+    exige_sin_mora: bool = False
+    exige_sin_huerfanos: bool = False
+    tope_usd: Decimal = Decimal("0")
 
 
 # --- 3.7c PromocionPrimeraCompra (configurable, effective dating) -----------
 @dataclass
 class PromocionPrimeraCompra:
     regla_id: str
-    tipo_beneficio: str = "producto"  # "producto" o "porcentaje"
+    tipo_beneficio: str = "producto"  # "producto", "porcentaje" o "monto_fijo"
     productos: str = ""  # Comma-separated list of product IDs/names
     valor: Decimal = Decimal("1")  # quantity for product, or percentage for porcentaje (e.g. 0.02)
     compra_minima: Decimal = Decimal("3")  # Comercial units threshold
@@ -506,6 +535,19 @@ class PromocionPrimeraCompra:
     # Industrial según otra lógica) -- se guarda por consistencia de esquema.
     aplica_a: str = "linea"
     descripcion: str = ""
+    etiqueta: str = ""
+    ciclo_cliente: str = ""
+    modo_escalado: str = "fijo"
+    tope_unidades_regalo: Decimal = Decimal("0")
+    ventana_pago_tipo: str = "no_aplica"
+    ventana_pago_dias: int = 0
+    ventana_dias_tipo: str = "calendario"
+    monedas_aplicables: str = "*"
+    productos_excluidos: str = ""
+    segmento_cliente: str = "*"
+    exige_sin_mora: bool = False
+    exige_sin_huerfanos: bool = False
+    tope_usd: Decimal = Decimal("0")
 
 
 # --- 3.7d DescuentoRecompra (configurable, recompra/recurrencia) -----------
@@ -547,6 +589,16 @@ class DescuentoRecompra:
     # ya no aplican con la lógica actual (pedido explícito del usuario).
     ventana_pago_tipo: str = "vencimiento"
     ventana_pago_dias: int = 3
+    monto_fijo: Decimal = Decimal("0")
+    etiqueta: str = ""
+    ventana_dias_tipo: str = "calendario"
+    dias_max_post_pago: int = 0
+    monedas_aplicables: str = "*"
+    productos_excluidos: str = ""
+    segmento_cliente: str = "*"
+    exige_sin_mora: bool = False
+    exige_sin_huerfanos: bool = False
+    tope_usd: Decimal = Decimal("0")
 
 
 # --- 3.7g Fidelización -------------------------------------------------------
@@ -588,6 +640,16 @@ class DescuentoProducto:
     pago_previo_moneda: str = "cualquiera"
     aplica_a: str = "linea"
     descripcion: str = ""
+    monto_fijo: Decimal = Decimal("0")
+    etiqueta: str = ""
+    ventana_pago_tipo: str = "no_aplica"
+    ventana_pago_dias: int = 0
+    ventana_dias_tipo: str = "calendario"
+    productos_excluidos: str = ""
+    segmento_cliente: str = "*"
+    exige_sin_mora: bool = False
+    exige_sin_huerfanos: bool = False
+    tope_usd: Decimal = Decimal("0")
 
 
 # --- 3.7f DescuentoDiferencialCambiario (configurable, diferencial camb) ----
@@ -637,6 +699,8 @@ class DescuentoDiferencialCambiario:
     # por consistencia de esquema.
     aplica_a: str = "linea"
     descripcion: str = ""
+    etiqueta: str = ""
+    tope_usd: Decimal = Decimal("0")
 
 
 # --- 3.8 ReglasRecurrencia (configurable, effective dating) ------------------
@@ -871,3 +935,4 @@ class ExclusionRegla:
     regla_tipo_a: str
     regla_tipo_b: str
     activo: bool = True
+    modo_resolucion: str = "mayor_monto"
