@@ -49,7 +49,7 @@ logger = logging.getLogger("cxc.engine")
 #
 # Súbela cuando cambie QUÉ se guarda del cálculo, no cuando cambie el
 # monto -- eso ya lo cubren las líneas y la lista.
-VERSION_DESGLOSE_MOTOR = "9"
+VERSION_DESGLOSE_MOTOR = "10"
 
 
 def _huella_de_abonos(vinculaciones: list[Vinculacion], orden: OrdenVenta) -> str:
@@ -278,13 +278,18 @@ class EngineRunner:
 
         assert isinstance(self._cfg, EngineConfig)
 
-        # Override cash_window_business_days with value from _Meta if available
+        # Override cash_window_business_days / modo_acumulacion with values from _Meta
         try:
             valor = self._repo.get_config("cash_window_business_days")
             if valor:
                 self._cfg = dataclasses.replace(
                     self._cfg, cash_window_business_days=int(valor)
                 )
+            modo_acum_cfg = (
+                self._repo.get_config("modo_acumulacion_descuentos") or ""
+            ).strip().lower()
+            if modo_acum_cfg in ("cascada", "aditivo"):
+                self._cfg = dataclasses.replace(self._cfg, modo_acumulacion=modo_acum_cfg)
         except Exception as e:
             logger.warning("Error al leer cash_window_business_days de _Meta: %s", e)
 
@@ -444,31 +449,61 @@ class EngineRunner:
             logger.warning("Error al leer historial de volumen del cliente: %s", e)
 
         cliente_es_industrial = False
-        try:
-            for cl_row in self._repo.all_clasificaciones_clientes():
-                if str(cl_row.get("cliente_id", "")) == str(orden.cliente_id) and (
-                    str(cl_row.get("es_industrial", "false")).strip().lower() == "true"
-                ):
-                    cliente_es_industrial = True
-                    break
-            if not cliente_es_industrial and orden.vendedor_email:
-                vend_lc = orden.vendedor_email.strip().lower()
-                for v_row in self._repo.all_vendedores():
-                    if str(v_row.get("vendedor_email", "")).strip().lower() == vend_lc and (
-                        str(v_row.get("es_industrial", "false")).strip().lower() == "true"
-                    ):
-                        cliente_es_industrial = True
-                        break
-        except Exception:
-            pass
-
         paletas_por_producto: dict[str, Decimal] = {}
+        volumen_por_producto_clasif: dict[str, float] = {}
         try:
             for p_cat in self._repo.all_catalogo():
                 if p_cat.unidades_por_paleta > Decimal("0"):
                     paletas_por_producto[str(p_cat.producto_id)] = p_cat.unidades_por_paleta
                     if p_cat.codigo:
                         paletas_por_producto[str(p_cat.codigo)] = p_cat.unidades_por_paleta
+                if p_cat.volumen and p_cat.volumen > Decimal("0"):
+                    volumen_por_producto_clasif[str(p_cat.producto_id)] = float(p_cat.volumen)
+                    if p_cat.codigo:
+                        volumen_por_producto_clasif[str(p_cat.codigo)] = float(p_cat.volumen)
+        except Exception:
+            pass
+
+        try:
+            from .clasificacion import (
+                INDUSTRIAL,
+                clasificar_comercial_industrial,
+                leer_parametros_clasificacion_industrial,
+                litros_de_lineas_industriales,
+            )
+
+            params_ind = leer_parametros_clasificacion_industrial(self._repo)
+            es_cli_ind = any(
+                str(cl_row.get("cliente_id", "")) == str(orden.cliente_id)
+                and str(cl_row.get("es_industrial", "false")).strip().lower()
+                in ("true", "1", "yes")
+                for cl_row in self._repo.all_clasificaciones_clientes()
+            )
+            es_vend_ind = False
+            if orden.vendedor_email:
+                vend_lc = orden.vendedor_email.strip().lower()
+                es_vend_ind = any(
+                    str(v_row.get("vendedor_email", "")).strip().lower() == vend_lc
+                    and str(v_row.get("es_industrial", "false")).strip().lower()
+                    in ("true", "1", "yes")
+                    for v_row in self._repo.all_vendedores()
+                )
+            info_lista = vigencias_listas.get(str(orden.lista_precios or ""), {})
+            es_lista_ind = str(info_lista.get("categoria") or "").strip().lower() == "industrial"
+            litros_ind = litros_de_lineas_industriales(lineas, volumen_por_producto_clasif)
+            res_clasif = clasificar_comercial_industrial(
+                vendedor_industrial=es_vend_ind,
+                cliente_industrial=es_cli_ind,
+                lista_industrial=es_lista_ind,
+                litros_industriales=litros_ind,
+                umbral_litros=params_ind["umbral_litros"],
+                criterios_minimos=params_ind["criterios_minimos"],
+                usar_vendedor=params_ind["usar_vendedor"],
+                usar_cliente=params_ind["usar_cliente"],
+                usar_lista=params_ind["usar_lista"],
+                usar_volumen=params_ind["usar_volumen"],
+            )
+            cliente_es_industrial = res_clasif.clasificacion == INDUSTRIAL
         except Exception:
             pass
 

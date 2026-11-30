@@ -1333,6 +1333,31 @@ def evaluar_descuentos_cotizacion(
                 extra["excluido_por"] = misma_fam[0]["codigo"]
                 extra["alerta"] = f"{extra['alerta']} {msg_dup}".strip()
 
+    # Efecto cascada entre descuentos compatibles activos:
+    # orden: primera_compra -> volumen/fidelidad -> recompra -> producto -> pronto_pago -> dif.
+    _orden_cascada = {
+        "primera_compra": 1,
+        "volumen": 2,
+        "fidelidad": 2,
+        "recompra": 3,
+        "producto": 4,
+        "pronto_pago": 5,
+        "diferencial": 6,
+    }
+    activos_casc = [
+        it for it in evaluados if not it.get("excluido_por") and not it["es_obsequio"]
+    ]
+    if len(activos_casc) > 1 and subtotal_lista > Decimal("0"):
+        activos_casc.sort(key=lambda x: _orden_cascada.get(str(x.get("familia") or ""), 9))
+        base_rem = subtotal_lista
+        for idx_c, it_c in enumerate(activos_casc):
+            monto_orig_c = Decimal(str(it_c["monto_estimado_usd"]))
+            if idx_c > 0 and Decimal(str(it_c.get("porcentaje") or "0")) > Decimal("0"):
+                factor_c = max(Decimal("0"), base_rem) / subtotal_lista
+                monto_orig_c = q2(monto_orig_c * factor_c)
+                it_c["monto_estimado_usd"] = float(monto_orig_c)
+            base_rem = max(Decimal("0"), base_rem - monto_orig_c)
+
     # Recolectar alertas y sumar descuentos efectivos en la cotización
     todas_alertas = list(alertas_globales)
     total_descuentos = Decimal("0")

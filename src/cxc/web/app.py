@@ -89,6 +89,8 @@ from cxc.engine.balance import (
 from cxc.engine.clasificacion import (
     UMBRAL_LITROS_INDUSTRIAL_DEFAULT,
     clasificar_comercial_industrial,
+    guardar_parametros_clasificacion_industrial,
+    leer_parametros_clasificacion_industrial,
     litros_de_lineas_industriales,
 )
 from cxc.engine.conciliacion import (
@@ -3023,6 +3025,57 @@ def resolve_vendedor_validado(
     return vendedor, mismatch
 
 
+def _insumos_nc_vs_motor_ajustados(
+    repo: Any,
+) -> tuple[list[Any], dict[str, dict[str, str]]]:
+    bandejas_base = repo.all_bandeja()
+    no_otorg = dict(_si_existe(repo, "all_descuentos_no_otorgados") or {})
+    try:
+        eng = getattr(repo, "_engine", None)
+        if eng is not None:
+            from dataclasses import replace as _dc_rep_aud
+
+            from cxc.ajustes_descuentos import (
+                ServicioAjustesDescuentos as _SrvAjAud,
+            )
+            from cxc.ajustes_descuentos import (
+                aplicar_ajustes_a_descuentos_orden as _ap_aj_aud,
+            )
+            from cxc.ajustes_descuentos import (
+                items_motor_de_bandeja as _it_mb_aud,
+            )
+
+            ajs_map = _SrvAjAud(eng).listar_activos_por_so()
+            if ajs_map:
+                ajustadas = []
+                for bf_a in bandejas_base:
+                    ajs_a = ajs_map.get(bf_a.so_id, [])
+                    if ajs_a:
+                        c_aud = _ap_aj_aud(
+                            _it_mb_aud(bf_a), float(bf_a.precio_base_calculado or 0), ajs_a
+                        )
+                        ajustadas.append(
+                            _dc_rep_aud(
+                                bf_a,
+                                total_descuentos=Decimal(
+                                    str(c_aud["total_descuento_ajustado"])
+                                ),
+                                ncs_calculadas=Decimal("0"),
+                            )
+                        )
+                        if c_aud["count_excluidos"] > 0 and bf_a.so_id not in no_otorg:
+                            no_otorg[bf_a.so_id] = {
+                                "motivo": str(ajs_a[0].get("motivo") or "Descuento no aplica"),
+                                "marcado_por": str(ajs_a[0].get("creado_por") or ""),
+                            }
+                    else:
+                        ajustadas.append(bf_a)
+                bandejas_base = ajustadas
+    except Exception:
+        pass
+    return bandejas_base, no_otorg
+
+
 def _detectar_facturado_por_debajo(repo: Any, dias: int = 60) -> list[dict[str, Any]]:
     """Filas de Auditoría para las ordenes que se venden o facturan por debajo de lo debido.
 
@@ -3108,6 +3161,7 @@ async def get_auditoria_consolidada(monto_minimo: float = 25.0, pct_minimo: floa
         ]
 
         facturas = repo.all_facturas()
+        _bandejas_aud, _no_otorg_aud = _insumos_nc_vs_motor_ajustados(repo)
         nc = [
             {
                 "so_id": h.so_id,
@@ -3119,9 +3173,9 @@ async def get_auditoria_consolidada(monto_minimo: float = 25.0, pct_minimo: floa
                 facturas,
                 repo.all_lineas_factura(),
                 repo.all_catalogo(),
-                repo.all_bandeja(),
+                _bandejas_aud,
                 decisiones_comerciales=_si_existe(repo, "all_decisiones_comerciales"),
-                descuentos_no_otorgados=_si_existe(repo, "all_descuentos_no_otorgados"),
+                descuentos_no_otorgados=_no_otorg_aud,
             )
             if h.veredicto not in ("coincide", "decision_comercial")
         ]
@@ -6272,6 +6326,15 @@ def _get_reporte_saldos_sync(refresh: bool = False):
         # Este saldo es el que consume el FIFO, asi que la marca tiene que
         # llegar hasta aca. Ver schema.descuentos_no_otorgados.
         descuentos_no_otorgados_saldos = repo.all_descuentos_no_otorgados()
+        ajustes_por_so_saldos: dict[str, list[dict[str, Any]]] = {}
+        try:
+            _eng_saldos = getattr(repo, "_engine", None)
+            if _eng_saldos is not None:
+                from cxc.ajustes_descuentos import ServicioAjustesDescuentos as _SrvAjSaldos
+
+                ajustes_por_so_saldos = _SrvAjSaldos(_eng_saldos).listar_activos_por_so()
+        except Exception:
+            ajustes_por_so_saldos = {}
         # Fase 0: solo Vinculaciones CONCILIADO cuentan como pagado real
         # para decidir si una orden está saldada.
         vincs = [v for v in repo.all_vinculaciones() if v.estado == EstadoVinculacion.CONCILIADO]
@@ -6895,6 +6958,43 @@ def _get_reporte_saldos_sync(refresh: bool = False):
                             "monto": float(b.ncs_calculadas),
                         }
                     )
+                _ajs_saldos_o = ajustes_por_so_saldos.get(o.so_id, [])
+                if _ajs_saldos_o:
+                    from cxc.ajustes_descuentos import (
+                        aplicar_ajustes_a_descuentos_orden as _ap_aj_saldos,
+                    )
+                    from cxc.ajustes_descuentos import (
+                        items_motor_de_bandeja as _it_mb_saldos,
+                    )
+
+                    _base_aj_saldos = (
+                        float(b.precio_base_calculado)
+                        if float(b.precio_base_calculado or 0) > 0
+                        else float(subtotal or o.monto_total or 0)
+                    )
+                    _calc_aj_saldos = _ap_aj_saldos(
+                        _it_mb_saldos(b), _base_aj_saldos, _ajs_saldos_o
+                    )
+                    total_descuentos_monto = float(_calc_aj_saldos["total_descuento_ajustado"])
+                    total_con_descuentos = round(
+                        max(0.0, _base_aj_saldos - total_descuentos_monto), 2
+                    )
+                    descuentos_desglose = [
+                        {
+                            "origen": it["origen"],
+                            "descripcion": it["descripcion"],
+                            "monto": float(it["monto_usd"]),
+                        }
+                        for it in _calc_aj_saldos["motor_items"]
+                        if not it.get("excluido") and not it.get("proyectado")
+                    ] + [
+                        {
+                            "origen": "especial",
+                            "descripcion": sp["descripcion"] or "Descuento especial",
+                            "monto": float(sp["monto_calculado_usd"]),
+                        }
+                        for sp in _calc_aj_saldos["especiales"]
+                    ]
             else:
                 total_descuentos_monto = 0.0
                 total_con_descuentos = float(o.monto_total)
@@ -11373,6 +11473,69 @@ async def get_bandeja_facturacion():
         ordenes_por_facturar = []
         notas_credito_pendientes = []
         descuentos_no_otorgados_b = get_repo().all_descuentos_no_otorgados()
+        ajustes_por_so_b: dict[str, list[dict[str, Any]]] = {}
+        try:
+            _eng_b = getattr(get_repo(), "_engine", None)
+            if _eng_b is not None:
+                from cxc.ajustes_descuentos import ServicioAjustesDescuentos as _SrvAjB
+
+                ajustes_por_so_b = _SrvAjB(_eng_b).listar_activos_por_so()
+        except Exception:
+            ajustes_por_so_b = {}
+
+        def _detalles_vigentes_bandeja(so_b: str, bf_b: Any) -> list[dict[str, Any]]:
+            if not bf_b:
+                return []
+            ajs_b = ajustes_por_so_b.get(so_b, [])
+            if not ajs_b:
+                return [
+                    {
+                        "origen": d.origen,
+                        "descripcion": d.descripcion,
+                        "monto": float(d.monto),
+                        "regla_id": d.regla_id,
+                        "porcentaje": float(d.porcentaje) if d.porcentaje is not None else None,
+                        "base": float(d.base) if d.base is not None else None,
+                        "componentes": d.componentes,
+                    }
+                    for d in bf_b.descuentos_detalle
+                ]
+            from cxc.ajustes_descuentos import (
+                aplicar_ajustes_a_descuentos_orden as _ap_aj_b,
+            )
+            from cxc.ajustes_descuentos import (
+                items_motor_de_bandeja as _it_mb_b,
+            )
+
+            c_b = _ap_aj_b(_it_mb_b(bf_b), float(bf_b.precio_base_calculado or 0), ajs_b)
+            return [
+                {
+                    "origen": it["origen"],
+                    "descripcion": it["descripcion"],
+                    "monto": float(it["monto_usd"]),
+                    "regla_id": it["regla_id"],
+                    "porcentaje": it["porcentaje"],
+                    "base": it["base"],
+                    "componentes": None,
+                }
+                for it in c_b["motor_items"]
+                if not it.get("excluido") and not it.get("proyectado")
+            ] + [
+                {
+                    "origen": "especial",
+                    "descripcion": sp["descripcion"] or "Descuento especial",
+                    "monto": float(sp["monto_calculado_usd"]),
+                    "regla_id": "ESPECIAL",
+                    "porcentaje": (
+                        float(sp["porcentaje"]) / 100.0
+                        if sp.get("porcentaje") is not None
+                        else None
+                    ),
+                    "base": float(bf_b.precio_base_calculado or 0),
+                    "componentes": None,
+                }
+                for sp in c_b["especiales"]
+            ]
         descuentos_pendientes_aprobar = []
         iva_pendiente_agentes = []
         auditoria_precios = []
@@ -11507,20 +11670,7 @@ async def get_bandeja_facturacion():
                         "cliente_nombre": c_name,
                         # Mismo desglose por regla que la Bandeja 2, para el
                         # botón de detalle que pidió el usuario.
-                        "descuentos_detalle": [
-                            {
-                                "origen": d.origen,
-                                "descripcion": d.descripcion,
-                                "monto": float(d.monto),
-                                "regla_id": d.regla_id,
-                                "porcentaje": (
-                                    float(d.porcentaje) if d.porcentaje is not None else None
-                                ),
-                                "base": float(d.base) if d.base is not None else None,
-                                "componentes": d.componentes,
-                            }
-                            for d in (b.descuentos_detalle if b else [])
-                        ],
+                        "descuentos_detalle": _detalles_vigentes_bandeja(o.so_id, b),
                         "wh_iva_agent": wh_agent,
                         "wh_iva_rate": wh_rate,
                         "fecha": o.fecha.isoformat()
@@ -11712,7 +11862,7 @@ async def get_bandeja_facturacion():
                         and o.so_id not in descuentos_no_otorgados_b
                         and not item.get("factura_saldada_odoo")
                     ):
-                        detalles_b = b.descuentos_detalle if b else []
+                        detalles_b = _detalles_vigentes_bandeja(o.so_id, b)
                         fact_sub = float(item.get("total_facturado_antes_impuestos") or 0.0)
                         # La tasa real de ESTA factura, no una constante: si
                         # el cliente retuvo IVA o la factura mezcla tasas,
@@ -11757,22 +11907,7 @@ async def get_bandeja_facturacion():
                                 # 2026): "colocar un botón de detalle donde
                                 # te muestre ese porcentaje que sugiere
                                 # aplicar de dcto de qué reglas viene".
-                                "descuentos_detalle": [
-                                    {
-                                        "origen": d.origen,
-                                        "descripcion": d.descripcion,
-                                        "monto": float(d.monto),
-                                        "regla_id": d.regla_id,
-                                        "porcentaje": (
-                                            float(d.porcentaje)
-                                            if d.porcentaje is not None
-                                            else None
-                                        ),
-                                        "base": float(d.base) if d.base is not None else None,
-                                        "componentes": d.componentes,
-                                    }
-                                    for d in detalles_b
-                                ],
+                                "descuentos_detalle": detalles_b,
                                 # Rebaja ya concedida en el precio, y el
                                 # excedente que ninguna regla justifica.
                                 "rebaja_en_precio": item.get("rebaja_en_precio"),
@@ -15794,7 +15929,7 @@ def _es_descuento_manual_patron_obsequio_conocido(
     discrepancia de compra_mínima seguiría siendo detectable por otros
     chequeos.
     """
-    if not (Decimal("99.9") <= disc_pct < Decimal("100")):
+    if not (Decimal("99") <= disc_pct < Decimal("100")):
         return False
     for p in promos_producto_activas:
         if p.vigencia_desde > fecha_orden:
@@ -16115,13 +16250,14 @@ async def get_nc_vs_motor(solo_fuera: bool = False):
     """
     try:
         repo = get_repo()
+        _bandejas_nc_ep, _no_otorg_nc_ep = _insumos_nc_vs_motor_ajustados(repo)
         hallazgos = evaluar_ncs_contra_motor(
             repo.all_facturas(),
             repo.all_lineas_factura(),
             repo.all_catalogo(),
-            repo.all_bandeja(),
+            _bandejas_nc_ep,
             decisiones_comerciales=_si_existe(repo, "all_decisiones_comerciales"),
-            descuentos_no_otorgados=_si_existe(repo, "all_descuentos_no_otorgados"),
+            descuentos_no_otorgados=_no_otorg_nc_ep,
         )
     except Exception as e:
         logger.exception("Error en /api/auditoria/nc-vs-motor")
@@ -17054,8 +17190,13 @@ def _get_ventas_sync(
         listas_industriales = {
             pid for pid, m in _mapeo_listas_clasif.items() if m.get("categoria") == "industrial"
         }
-        volumen_por_producto_clasif = {p.producto_id: float(p.volumen) for p in repo.all_catalogo()}
-        umbral_litros_industrial = get_umbral_litros_industrial(repo)
+        volumen_por_producto_clasif: dict[str, float] = {}
+        for p_cat_cl in repo.all_catalogo():
+            volumen_por_producto_clasif[str(p_cat_cl.producto_id)] = float(p_cat_cl.volumen)
+            if p_cat_cl.codigo:
+                volumen_por_producto_clasif[str(p_cat_cl.codigo)] = float(p_cat_cl.volumen)
+        params_ind_ventas = leer_parametros_clasificacion_industrial(repo)
+        umbral_litros_industrial = params_ind_ventas["umbral_litros"]
 
         # Reglas de días de crédito máximo por volumen -- SOLO validación en
         # Ventas contra el plazo real que Odoo otorgó (dias_credito_odoo_map,
@@ -17481,16 +17622,45 @@ def _get_ventas_sync(
                 from cxc.ajustes_descuentos import (
                     aplicar_ajustes_a_descuentos_orden as _ap_aj_v,
                 )
+                from cxc.ajustes_descuentos import (
+                    items_motor_de_bandeja as _it_mb_v,
+                )
 
                 _base_aj_v = (
                     float(b.precio_base_calculado)
                     if (b and float(b.precio_base_calculado or 0) > 0)
                     else float(venta_bruta_real or 0)
                 )
-                calc_aj_v = _ap_aj_v(b.descuentos_detalle if b else [], _base_aj_v, ajs_so_v)
-                motor_total_descuentos = Decimal(str(calc_aj_v["total_descuento_ajustado"])) + (
-                    Decimal(str(b.ncs_calculadas)) if b else Decimal("0")
+                calc_aj_v = _ap_aj_v(_it_mb_v(b), _base_aj_v, ajs_so_v)
+                motor_total_descuentos = Decimal(str(calc_aj_v["total_descuento_ajustado"]))
+                _delta_teorico = float(calc_aj_v["total_excluido"]) - float(
+                    calc_aj_v["total_especial"]
                 )
+                _excl_contado_sin_pago = (not vincs_por_so.get(o.so_id)) and any(
+                    a_x.get("activo", True)
+                    and str(a_x.get("accion") or "").upper() == "EXCLUIR_MOTOR"
+                    and (
+                        str(a_x.get("descuento_origen") or "").strip().lower() == "contado"
+                        or not str(a_x.get("descuento_origen") or "").strip()
+                    )
+                    for a_x in ajs_so_v
+                )
+                if _excl_contado_sin_pago:
+                    # Si aún no hay pago y ya se marcó Contado como no aplicable,
+                    # el teórico tampoco proyecta ese Contado: solo conserva lo vigente real.
+                    ves_desc_teorico = min(ves_desc_teorico, float(motor_total_descuentos))
+                    usd_desc_teorico = min(usd_desc_teorico, float(motor_total_descuentos))
+                elif abs(_delta_teorico) > 0.005:
+                    ves_desc_teorico = max(0.0, ves_desc_teorico - _delta_teorico)
+                    usd_desc_teorico = max(0.0, usd_desc_teorico - _delta_teorico)
+                if teorico_row is not None and ves_bruta_teorica is not None:
+                    ves_neta_teorica = max(0.0, ves_bruta_teorica - ves_desc_teorico)
+                    ves_neta_teorica_iva = ves_neta_teorica * (1 + iva_rate + igtf_rate)
+                if teorico_row is not None and usd_bruta_teorica is not None:
+                    usd_neta_teorica = max(0.0, usd_bruta_teorica - usd_desc_teorico)
+                    usd_neta_teorica_iva = usd_neta_teorica * (1 + iva_rate + igtf_rate)
+            elif o.so_id in descuentos_no_otorgados:
+                motor_total_descuentos = Decimal("0")
             # Sin ningún pago vinculado todavía, el cálculo REAL de contado
             # da $0 -- `contado_evaluable` exige al menos un abono (ver
             # `_calcular_componentes`) -- aunque el vendedor ya haya cargado
@@ -18029,6 +18199,11 @@ def _get_ventas_sync(
                 lista_industrial=str(o.lista_precios or "") in listas_industriales,
                 litros_industriales=_litros_industriales_o,
                 umbral_litros=umbral_litros_industrial,
+                criterios_minimos=params_ind_ventas["criterios_minimos"],
+                usar_vendedor=params_ind_ventas["usar_vendedor"],
+                usar_cliente=params_ind_ventas["usar_cliente"],
+                usar_lista=params_ind_ventas["usar_lista"],
+                usar_volumen=params_ind_ventas["usar_volumen"],
             )
 
             so_key_v = str(o.so_id or "").strip().upper()
@@ -18925,13 +19100,19 @@ async def get_ventas_detalle(so_id: str):
                                 "litros_total": round(float(fila["litros_total"]), 3),
                             }
                         )
+                    conceptos_raw_ves_det = conceptos_descuento_teorico(
+                        inputs, lista_ves_id, pura_bcv=True
+                    )
+                    conceptos_raw_usd_det = conceptos_descuento_teorico(
+                        inputs, lista_usd_id, pura_bcv=False
+                    )
                     conceptos_teorico_ves = [
                         {"concepto": c["concepto"], "monto": round(float(c["monto"]), 2)}
-                        for c in conceptos_descuento_teorico(inputs, lista_ves_id, pura_bcv=True)
+                        for c in conceptos_raw_ves_det
                     ]
                     conceptos_teorico_usd = [
                         {"concepto": c["concepto"], "monto": round(float(c["monto"]), 2)}
-                        for c in conceptos_descuento_teorico(inputs, lista_usd_id, pura_bcv=False)
+                        for c in conceptos_raw_usd_det
                     ]
             except Exception as e_motor:
                 logger.warning(
@@ -19095,7 +19276,7 @@ async def get_ventas_detalle(so_id: str):
                 if (config.odoo.url and oid_det)
                 else None
             )
-            _eng_det = _inicio_engine_seguro()
+            _eng_det = getattr(repo, "_engine", None) or _inicio_engine_seguro()
             if _eng_det is not None:
                 from cxc.ajustes_descuentos import (
                     AjusteDescuentoError as _AjDetErr,
@@ -19105,6 +19286,9 @@ async def get_ventas_detalle(so_id: str):
                 )
                 from cxc.ajustes_descuentos import (
                     aplicar_ajustes_a_descuentos_orden as _ap_aj_det,
+                )
+                from cxc.ajustes_descuentos import (
+                    items_motor_de_bandeja as _it_mb_det,
                 )
 
                 _srv_det = _SrvAjDet(_eng_det)
@@ -19119,14 +19303,47 @@ async def get_ventas_detalle(so_id: str):
                     if (_bf_det and float(_bf_det.precio_base_calculado or 0) > 0)
                     else float(orden.monto_total or 0)
                 )
-                _act_det = _srv_det.listar_por_so(so_id, solo_activos=True)
-                _calc_det = _ap_aj_det(
-                    list(_bf_det.descuentos_detalle) if _bf_det else [], _base_det, _act_det
+                _usd_ids_det, _ = listas_configuradas(repo)
+                _es_usd_det = str(orden.lista_precios or "") in {str(x) for x in _usd_ids_det}
+                _proy_det = (
+                    locals().get("conceptos_raw_usd_det", [])
+                    if _es_usd_det
+                    else locals().get("conceptos_raw_ves_det", [])
                 )
+                _items_det = _it_mb_det(_bf_det, proyectados=_proy_det)
+                _act_det = _srv_det.listar_por_so(so_id, solo_activos=True)
+                # Compatibilidad con órdenes que tenían la marca global heredada:
+                # si no hay exclusiones individuales aún pero estaba en ``descuentos_no_otorgados``,
+                # pre-marca todos los ítems como excluidos para mostrarlos en las casillas.
+                if not _act_det:
+                    _no_ot_map = _si_existe(repo, "all_descuentos_no_otorgados") or {}
+                    if so_id in _no_ot_map:
+                        _legacy_info = _no_ot_map.get(so_id) or {}
+                        _act_det = [
+                            {
+                                "ajuste_id": 0,
+                                "accion": "EXCLUIR_MOTOR",
+                                "descuento_origen": str(
+                                    getattr(it_d, "origen", None)
+                                    if not isinstance(it_d, dict)
+                                    else it_d.get("origen", "")
+                                ),
+                                "regla_id": str(
+                                    getattr(it_d, "regla_id", None)
+                                    if not isinstance(it_d, dict)
+                                    else it_d.get("regla_id", "")
+                                ),
+                                "motivo": str(_legacy_info.get("motivo") or "No otorgado"),
+                                "creado_por": str(_legacy_info.get("marcado_por") or ""),
+                                "activo": True,
+                            }
+                            for it_d in _items_det
+                        ]
+                _calc_det = _ap_aj_det(_items_det, _base_det, _act_det)
                 ajustes_det_payload = {
                     "limpieza_activa": _limp_det,
                     "es_orden_odoo_existente": _es_od_det,
-                    "puede_editar": bool(_limp_det and _es_od_det),
+                    "puede_editar": bool(_limp_det),
                     **_calc_det,
                 }
         except Exception:
@@ -19491,6 +19708,102 @@ async def post_config_clasificacion_cliente(
         raise HTTPException(
             status_code=500, detail="Error interno del servidor."
         ) from e
+
+
+class ClasificacionIndustrialParametrosRequest(BaseModel):
+    umbral_litros: float = Field(default=18.92, ge=0, allow_inf_nan=False)
+    criterios_minimos: int = Field(default=2, ge=1, le=4)
+    usar_cliente: bool = True
+    usar_vendedor: bool = True
+    usar_lista: bool = True
+    usar_volumen: bool = True
+
+
+@app.get("/api/config/clasificacion-industrial-parametros")
+async def get_config_clasificacion_industrial_parametros():
+    """Parámetros activos y conteos para diferenciar clientes Comerciales vs Industriales."""
+    try:
+        repo = get_repo()
+        params = leer_parametros_clasificacion_industrial(repo)
+        n_clientes_ind = sum(
+            1
+            for c in repo.all_clasificaciones_clientes()
+            if str(c.get("es_industrial", "false")).strip().lower() in ("true", "1", "yes")
+        )
+        n_vendedores_ind = sum(
+            1
+            for v in repo.all_vendedores()
+            if str(v.get("es_industrial", "false")).strip().lower() in ("true", "1", "yes")
+        )
+        mapeo_l = get_pricelist_mapeo(repo)
+        n_listas_ind = sum(
+            1
+            for m in mapeo_l.values()
+            if isinstance(m, dict) and m.get("categoria") == "industrial"
+        )
+        modo_acum = (
+            (repo.get_config("modo_acumulacion_descuentos") or "cascada").strip().lower()
+        )
+        if modo_acum not in ("cascada", "aditivo"):
+            modo_acum = "cascada"
+        return {
+            "umbral_litros": float(params["umbral_litros"]),
+            "criterios_minimos": int(params["criterios_minimos"]),
+            "usar_cliente": bool(params["usar_cliente"]),
+            "usar_vendedor": bool(params["usar_vendedor"]),
+            "usar_lista": bool(params["usar_lista"]),
+            "usar_volumen": bool(params["usar_volumen"]),
+            "modo_acumulacion": modo_acum,
+            "resumen_senales": {
+                "clientes_marcados_industrial": n_clientes_ind,
+                "vendedores_marcados_industrial": n_vendedores_ind,
+                "listas_marcadas_industrial": n_listas_ind,
+            },
+        }
+    except Exception as e:
+        logger.exception("Error leyendo clasificacion-industrial-parametros")
+        raise HTTPException(status_code=500, detail="Error interno del servidor.") from e
+
+
+@app.post("/api/config/clasificacion-industrial-parametros")
+async def post_config_clasificacion_industrial_parametros(
+    req: ClasificacionIndustrialParametrosRequest,
+    cxc_session: str | None = Cookie(default=None),
+):
+    _exigir_permiso_app(
+        cxc_session, "sistema.recalcular", "cobranza.aprobar_pagos", "auditoria.decidir"
+    )
+    try:
+        repo = get_repo()
+        guardado = guardar_parametros_clasificacion_industrial(
+            repo,
+            umbral_litros=Decimal(str(req.umbral_litros)),
+            criterios_minimos=req.criterios_minimos,
+            usar_cliente=req.usar_cliente,
+            usar_vendedor=req.usar_vendedor,
+            usar_lista=req.usar_lista,
+            usar_volumen=req.usar_volumen,
+        )
+        for _c_obj in (_VENTAS_CACHE, _REPORTE_SALDOS_CACHE, _SALDOS_REALES_CACHE):
+            if isinstance(_c_obj, dict):
+                _c_obj["data"] = None
+                _c_obj["timestamp"] = 0.0
+        _AUDITORIA_CONSOLIDADA_CACHE.clear()
+        return {
+            "status": "success",
+            "message": "Parámetros de clasificación Comercial vs Industrial guardados.",
+            "parametros": {
+                "umbral_litros": float(guardado["umbral_litros"]),
+                "criterios_minimos": int(guardado["criterios_minimos"]),
+                "usar_cliente": bool(guardado["usar_cliente"]),
+                "usar_vendedor": bool(guardado["usar_vendedor"]),
+                "usar_lista": bool(guardado["usar_lista"]),
+                "usar_volumen": bool(guardado["usar_volumen"]),
+            },
+        }
+    except Exception as e:
+        logger.exception("Error guardando clasificacion-industrial-parametros")
+        raise HTTPException(status_code=500, detail="Error interno del servidor.") from e
 
 
 class AprobarDescuentoSistemaRequest(BaseModel):

@@ -628,8 +628,8 @@ def test_pedido_aprobado_va_a_odoo_sin_descuento_en_lineas_y_con_nota_en_chatter
     assert cot.lista_precios_nombre == "Pago VES Nov 2026"
     assert cot.token_preview != ""
     assert cot.subtotal == Decimal("72.00")
-    assert cot.total_descuentos == Decimal("7.92")  # 3% ($2.16) + 8% ($5.76)
-    assert cot.subtotal_neto == Decimal("64.08")
+    assert cot.total_descuentos == Decimal("7.75")  # Cascada: 3% ($2.16) + 8% de $69.84 ($5.59)
+    assert cot.subtotal_neto == Decimal("64.25")
     assert odoo.creados == []
 
     # 2. Convertir en pedido -> pasa a PENDIENTE_APROBACION en CxC (sin tocar Odoo todavía)
@@ -660,7 +660,7 @@ def test_pedido_aprobado_va_a_odoo_sin_descuento_en_lineas_y_con_nota_en_chatter
 
     # En CxC los descuentos sí permanecen guardados en el documento
     guardado_cxc = svc.obtener(ped.documento_id)
-    assert guardado_cxc.total_descuentos == Decimal("7.92")
+    assert guardado_cxc.total_descuentos == Decimal("7.75")
     assert len(guardado_cxc.descuentos_elegidos) == 2
 
     with pytest.raises(DocumentoYaEnviado):

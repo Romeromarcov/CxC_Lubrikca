@@ -8,6 +8,7 @@ from .servicio import (
     AjusteDescuentoError,
     ServicioAjustesDescuentos,
     aplicar_ajustes_a_descuentos_orden,
+    items_motor_de_bandeja,
 )
 
 __all__ = [
@@ -18,4 +19,5 @@ __all__ = [
     "SETTING_LIMPIEZA_ACTIVA",
     "ServicioAjustesDescuentos",
     "aplicar_ajustes_a_descuentos_orden",
+    "items_motor_de_bandeja",
 ]

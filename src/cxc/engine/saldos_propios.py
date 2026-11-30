@@ -518,12 +518,14 @@ def _recolectar_estado_bd(
             continue
         ajustes_so = ajustes_descuentos_por_so.get(bf.so_id, [])
         if ajustes_so:
+            from cxc.ajustes_descuentos import items_motor_de_bandeja as _items_mb
+
             base_aj = bf.precio_base_calculado or ord_obj.monto_total
-            calc_aj = aplicar_ajustes_a_descuentos_orden(bf.descuentos_detalle, base_aj, ajustes_so)
+            calc_aj = aplicar_ajustes_a_descuentos_orden(_items_mb(bf), base_aj, ajustes_so)
             monto_d = q2(_dec(calc_aj["total_descuento_ajustado"]))
             so_con_especiales_aplicados.add(bf.so_id)
         else:
-            monto_d = q2(_dec(bf.total_descuentos))
+            monto_d = q2(_dec(bf.total_descuentos) + _dec(bf.ncs_calculadas))
         if monto_d <= 0:
             continue
         b = ensure_bucket(ord_obj.cliente_id, "", ord_obj.vendedor_email)

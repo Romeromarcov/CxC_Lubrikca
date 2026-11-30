@@ -157,6 +157,7 @@ class EngineConfig:
     iva_rate: Decimal = Decimal("0.16")
     igtf_rate: Decimal = Decimal("0.03")
     igtf_activo: bool = False
+    modo_acumulacion: str = "cascada"
 
     @classmethod
     def from_env(cls) -> EngineConfig:
@@ -164,6 +165,9 @@ class EngineConfig:
         raw_usd = os.environ.get("ENGINE_VALID_PRICELISTS_USD", "4,8,USD")
         valid_ves = [x.strip() for x in raw_ves.split(",") if x.strip()]
         valid_usd = [x.strip() for x in raw_usd.split(",") if x.strip()]
+        modo_acum = (os.environ.get("ENGINE_MODO_ACUMULACION") or "cascada").strip().lower()
+        if modo_acum not in ("cascada", "aditivo"):
+            modo_acum = "cascada"
         return cls(
             cash_window_business_days=_get_int("CASH_WINDOW_BUSINESS_DAYS", 3),
             valid_pricelists_ves=valid_ves,
@@ -171,6 +175,7 @@ class EngineConfig:
             iva_rate=_get_decimal("ENGINE_IVA_RATE", "0.16"),
             igtf_rate=_get_decimal("ENGINE_IGTF_RATE", "0.03"),
             igtf_activo=_get_bool("ENGINE_IGTF_ACTIVO", False),
+            modo_acumulacion=modo_acum,
         )
 
 

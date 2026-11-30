@@ -172,10 +172,7 @@
                 const btnVerSo = typeof window.abrirModalDetalleOrden === "function"
                     ? `<button type="button" class="btn-secondary" style="padding:0.32rem 0.6rem; font-size:0.78rem;" onclick="abrirModalDetalleOrden('${soRef}')">👁 Ver SO</button>`
                     : `<span class="cap-sub">🔒 Solo lectura</span>`;
-                const btnAj = (d.puede_ajustar_descuentos && typeof window.abrirModalAjustesDescuentos === "function")
-                    ? `<button type="button" class="btn-secondary" style="padding:0.32rem 0.6rem; font-size:0.78rem; background:#ede9fe; color:#5b21b6; border-color:#c4b5fd;" onclick="abrirModalAjustesDescuentos('${soRef}')">✏️ Ajustar Desc.</button>`
-                    : "";
-                accionesHtml = `${btnVerSo}${btnPagosVinc}${btnAj}`;
+                accionesHtml = `${btnVerSo}${btnPagosVinc}`;
             } else {
                 const editable = !bloqueadoOdoo;
                 const btnPreview = d.preview_path

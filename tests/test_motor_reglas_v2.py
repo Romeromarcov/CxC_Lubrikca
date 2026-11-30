@@ -674,9 +674,9 @@ def test_exclusion_individual_por_componente_y_permisos_vendedor() -> None:
             sa.text(
                 "INSERT INTO ordenes_venta (so_id, cliente_id, fecha, monto_total, "
                 "lista_precios, vendedor_email, es_primera_compra, facturada, "
-                "estado_orden, dias_credito, odoo_order_id) VALUES "
+                "estado_orden, dias_credito) VALUES "
                 "('SO_RBAC', 'C1', '2026-09-05', 1000, 'USD', 'v@lubrikca.com', "
-                "0, 0, 'sale', 0, 999)"
+                "0, 0, 'sale', 0)"
             )
         )
 
@@ -979,8 +979,8 @@ def test_base_subtotal_sin_iva_calificable_y_apilamiento_aditivo_sin_cascada() -
     )
     assert bf_mix.total_descuentos == Decimal("140.00")
 
-    # 2) Apilamiento aditivo sin cascada: $1,000 Cajas (10 * 50L = 500L)
-    # Volumen 5% ($50) + Contado 8% ($80) = $130.00 -> Neto sin IVA = $870; con IVA 16% = $1,009.20
+    # 2) Efecto cascada: $1,000 Cajas (10 * 50L = 500L)
+    # Volumen 5% ($50) -> resto $950 -> Contado 8% ($76) = $126.00 -> Neto $874; c/IVA $1,013.84
     r_vol_5 = DescuentoVolumen(
         regla_id="FID_GLOBAL_2500L",
         marca="GLOBAL OIL",
@@ -1004,7 +1004,7 @@ def test_base_subtotal_sin_iva_calificable_y_apilamiento_aditivo_sin_cascada() -
         inputs(
             orden=ord_add,
             lineas=[ln_c10],
-            abonos=[_abono_usd("SO_ADD", "1009.20", datetime(2026, 9, 6, 10, 0))],
+            abonos=[_abono_usd("SO_ADD", "1013.84", datetime(2026, 9, 6, 10, 0))],
             descuentos=[r_caja_8],
             descuentos_volumen=[r_vol_5],
             price_resolver=pr,
@@ -1012,7 +1012,8 @@ def test_base_subtotal_sin_iva_calificable_y_apilamiento_aditivo_sin_cascada() -
             fecha_calculo=date(2026, 9, 6),
         )
     )
-    assert bf_add.total_descuentos == Decimal("130.00")
+    assert bf_add.total_descuentos == Decimal("126.00")
+    assert bf_add.descuentos_teorico_usd == Decimal("126.00")
 
     # 3) Recompra 5% y Primera Compra 2% en pedido mixto ($500 Cajas + $500 Tambor = $1,000)
     ln_c5 = b.linea(
@@ -1118,3 +1119,432 @@ def test_base_subtotal_sin_iva_calificable_y_apilamiento_aditivo_sin_cascada() -
         )
     )
     assert bf_1ra_ci.ncs_calculadas == Decimal("10.00")
+
+
+def test_primera_compra_tres_vias_obsequio_y_exclusion_individual() -> None:
+    """Valida las reglas de Primera Compra acordadas:
+    - Si existe >=1 unidad del SKU promocional con precio $0, dcto 99% o dcto 99.99%, el obsequio
+      ya está aplicado: NO sugiere nueva N/C ni cae al respaldo del 2%.
+    - Si el SKU viene a precio completo sin dcto, sugiere emitir N/C sobre el SKU.
+    - Si se marca como 'No aplica' vía sincronizar-exclusiones, el descuento vigente pasa a $0.
+    """
+    from cxc.ajustes_descuentos import (
+        ServicioAjustesDescuentos,
+        aplicar_ajustes_a_descuentos_orden,
+        items_motor_de_bandeja,
+    )
+
+    pr = resolver(
+        {
+            **precios_ambas_listas("9999", ves="130", usd="100"),
+            **precios_ambas_listas("1033", ves="39", usd="30"),
+        }
+    )
+    promo_3 = PromocionPrimeraCompra(
+        regla_id="PROMO_NUEVO_GLOBAL",
+        tipo_beneficio="producto",
+        productos="1033,1022",
+        valor=Decimal("1"),
+        compra_minima=Decimal("3"),
+        regalo_tipo="solo_uno",
+        vigencia_desde=date(2026, 1, 1),
+        categorias_aplica="COMERCIAL",
+        solo_primera_compra=True,
+        ciclo_cliente="solo_primera",
+    )
+    promo_2pct = PromocionPrimeraCompra(
+        regla_id="PRIMERA_COMPRA_COMERCIAL_2PCT",
+        tipo_beneficio="porcentaje",
+        productos="",
+        valor=Decimal("0.02"),
+        compra_minima=Decimal("0"),
+        vigencia_desde=date(2026, 1, 1),
+        categorias_aplica="COMERCIAL",
+        categorias_descuento="COMERCIAL",
+        solo_primera_compra=True,
+        ciclo_cliente="solo_primera",
+    )
+    ord_base = b.orden("SO_GIFT", fecha=date(2026, 9, 5), lista=LISTA_USD, primera=True)
+    ln_cajas = b.linea(
+        "LC_G",
+        so_id="SO_GIFT",
+        producto="9999",
+        marca="GLOBAL OIL",
+        categoria="COMERCIAL",
+        presentacion_odoo="CAJA",
+        cantidad="4",
+        precio="100",
+    )
+
+    # Vía 1: Precio $0 manual -> ya otorgado, ncs_calculadas == 0 y NO cae al 2%
+    ln_cero = b.linea(
+        "LG_0",
+        so_id="SO_GIFT",
+        producto="1033",
+        marca="GLOBAL OIL",
+        categoria="COMERCIAL",
+        presentacion_odoo="CAJA",
+        cantidad="1",
+        precio="0",
+    )
+    bf_cero = calcular_factura(
+        inputs(
+            orden=ord_base,
+            lineas=[ln_cajas, ln_cero],
+            promociones=[promo_3, promo_2pct],
+            price_resolver=pr,
+        )
+    )
+    assert bf_cero.ncs_calculadas == Decimal("0.00")
+    assert bf_cero.total_descuentos == Decimal("0.00")
+
+    # Vía 2: Descuento manual 99% o 99.99% -> ya otorgado, ncs_calculadas == 0 y NO cae al 2%
+    for dcto_str in ("99", "99.99"):
+        ln_99 = b.linea(
+            "LG_99",
+            so_id="SO_GIFT",
+            producto="1033",
+            marca="GLOBAL OIL",
+            categoria="COMERCIAL",
+            presentacion_odoo="CAJA",
+            cantidad="1",
+            precio="30",
+            descuento=dcto_str,
+        )
+        bf_99 = calcular_factura(
+            inputs(
+                orden=ord_base,
+                lineas=[ln_cajas, ln_99],
+                promociones=[promo_3, promo_2pct],
+                price_resolver=pr,
+            )
+        )
+        assert bf_99.ncs_calculadas == Decimal("0.00")
+        assert bf_99.total_descuentos == Decimal("0.00")
+
+    # Sin las 3 vías (precio completo $30) -> sugiere N/C de $30.00
+    ln_full = b.linea(
+        "LG_FULL",
+        so_id="SO_GIFT",
+        producto="1033",
+        marca="GLOBAL OIL",
+        categoria="COMERCIAL",
+        presentacion_odoo="CAJA",
+        cantidad="1",
+        precio="30",
+        descuento="0",
+    )
+    bf_full = calcular_factura(
+        inputs(
+            orden=ord_base,
+            lineas=[ln_cajas, ln_full],
+            promociones=[promo_3, promo_2pct],
+            price_resolver=pr,
+        )
+    )
+    assert bf_full.ncs_calculadas == Decimal("30.00")
+
+    # Si se marca como 'No aplica' individualmente, queda en $0
+    from sqlalchemy.pool import StaticPool
+
+    eng = sa.create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    metadata.create_all(eng)
+    with eng.begin() as conn:
+        conn.execute(
+            sa.text(
+                "INSERT INTO ordenes_venta (so_id, cliente_id, fecha, monto_total, "
+                "lista_precios, vendedor_email, es_primera_compra, facturada, "
+                "estado_orden, dias_credito) VALUES "
+                "('SO_GIFT', 'C1', '2026-09-05', 430, 'USD', 'v@lubrikca.com', "
+                "1, 0, 'sale', 0)"
+            )
+        )
+    srv = ServicioAjustesDescuentos(eng)
+    res_sync = srv.sincronizar_exclusiones_motor(
+        so_id="SO_GIFT",
+        excluidos=[{"descuento_origen": "primera_compra", "regla_id": "PROMO_NUEVO_GLOBAL"}],
+        motivo="Obsequio no acordado en negociación",
+        actor="admin@lubrikca.com",
+    )
+    assert len(res_sync) == 1
+    ajustes_act = srv.listar_por_so("SO_GIFT", solo_activos=True)
+    calc_aj = aplicar_ajustes_a_descuentos_orden(
+        items_motor_de_bandeja(bf_full),
+        Decimal("430"),
+        ajustes_act,
+    )
+    assert calc_aj["total_descuento_ajustado"] == 0.0
+    assert calc_aj["count_excluidos"] == 1
+
+
+def test_recompra_clientes_comerciales_incluye_pailas_y_excluye_clientes_industriales() -> None:
+    """1) Migración v3 deja REC_GLOBAL_TRAMO1/2 con segmento_cliente='comercial' y categoria='*'.
+    2) Un cliente Comercial que compra 3 pailas (solo 1 señal industrial < 2) SÍ recibe Recompra.
+    3) Un cliente Industrial (>=2 señales industriales) queda excluido de Recompra.
+    4) GET/POST /api/config/clasificacion-industrial-parametros lee y persiste parámetros.
+    """
+    import importlib.util
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from alembic.operations import Operations
+    from alembic.runtime.migration import MigrationContext
+    from fastapi.testclient import TestClient
+
+    from cxc.engine.clasificacion import (
+        INDUSTRIAL,
+        clasificar_comercial_industrial,
+    )
+    from cxc.permisos import efectivos
+    from cxc.repositories import InMemoryRepository
+    from cxc.web.app import app
+
+    mig_path = (
+        Path(__file__).resolve().parents[1]
+        / "alembic"
+        / "versions"
+        / "a2b4c6d8e0f1_recompra_cliente_comercial_cascada_v3.py"
+    )
+    spec = importlib.util.spec_from_file_location("mig_v3", mig_path)
+    assert spec is not None and spec.loader is not None
+    mig_v3 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig_v3)
+
+    eng = sa.create_engine("sqlite:///:memory:")
+    metadata.create_all(eng)
+    with eng.begin() as conn:
+        conn.execute(
+            sa.text(
+                "INSERT INTO descuentos_recompra (regla_id, marca, categoria, "
+                "min_unidades, max_unidades, porcentaje, vigencia_desde, activo, "
+                "requiere_pago_previo, aplica_a, ventana_pago_tipo, ventana_pago_dias, "
+                "dias_max_post_pago, segmento_cliente) VALUES "
+                "('REC_GLOBAL_TRAMO1', '*', 'COMERCIAL', 2, 4, 0.03, '2026-01-01', "
+                "1, 0, 'linea', 'vencimiento', 3, 3, '*'), "
+                "('REC_GLOBAL_TRAMO2', '*', 'COMERCIAL', 5, 999999, 0.05, '2026-01-01', "
+                "1, 0, 'linea', 'vencimiento', 3, 3, '*')"
+            )
+        )
+        ctx = MigrationContext.configure(conn)
+        with Operations.context(ctx):
+            mig_v3.upgrade()
+        r1 = (
+            conn.execute(
+                sa.text(
+                    "SELECT categoria, segmento_cliente FROM descuentos_recompra "
+                    "WHERE regla_id='REC_GLOBAL_TRAMO1'"
+                )
+            )
+            .mappings()
+            .one()
+        )
+        assert r1["segmento_cliente"] == "comercial"
+        assert r1["categoria"] == "*"
+
+    pr = resolver(precios_ambas_listas("PAILA_IND", ves="260", usd="200"), {"PAILA_IND": "19"})
+    r_rec_paila = DescuentoRecompra(
+        regla_id="REC_GLOBAL_TRAMO1",
+        marca="*",
+        categoria="*",
+        min_unidades=Decimal("2"),
+        max_unidades=Decimal("4"),
+        porcentaje=Decimal("0.03"),
+        vigencia_desde=date(2026, 1, 1),
+        aplica_a="linea",
+        ventana_pago_tipo="vencimiento",
+        ventana_pago_dias=3,
+        dias_max_post_pago=3,
+        segmento_cliente="comercial",
+    )
+    ord_ant = b.orden(
+        "SO_ANT_P",
+        fecha=date(2026, 9, 1),
+        fecha_entrega=date(2026, 9, 1),
+        lista=LISTA_USD,
+        monto_total="400",
+        dias_credito=7,
+    )
+    vinc_ant = b.vinculacion(
+        vinc_id="V_ANT_P",
+        pago_id="PG_ANT_P",
+        so_id="SO_ANT_P",
+        monto_aplicado="400",
+        hora=datetime(2026, 9, 4, 12, 0),
+        moneda_abono=Moneda.USD,
+        tipo_tasa_abono=TipoTasa.N_A,
+    )
+    ln_3_pailas = b.linea(
+        "LP3",
+        so_id="SO_PAILA_COM",
+        producto="PAILA_IND",
+        marca="GLOBAL OIL",
+        categoria="INDUSTRIAL",
+        presentacion_odoo="PAILA",
+        cantidad="3",
+        precio="200",
+    )
+    ord_paila = b.orden(
+        "SO_PAILA_COM",
+        fecha=date(2026, 9, 5),
+        fecha_entrega=date(2026, 9, 5),
+        lista=LISTA_USD,
+        primera=False,
+        monto_total="600",
+    )
+
+    # Cliente Comercial comprando 3 pailas (57L >= 18.92L -> solo 1 señal < 2 -> Comercial)
+    cl_com = clasificar_comercial_industrial(
+        vendedor_industrial=False,
+        cliente_industrial=False,
+        lista_industrial=False,
+        litros_industriales=Decimal("57"),
+    )
+    assert cl_com.clasificacion != INDUSTRIAL
+    bf_com = calcular_factura(
+        replace(
+            inputs(
+                orden=ord_paila,
+                lineas=[ln_3_pailas],
+                descuentos_recompra=[r_rec_paila],
+                orden_anterior=ord_ant,
+                orden_anterior_vincs=[vinc_ant],
+                price_resolver=pr,
+            ),
+            cliente_es_industrial=(cl_com.clasificacion == INDUSTRIAL),
+        )
+    )
+    assert bf_com.total_descuentos == Decimal("18.00")  # 3% de $600 en pailas
+
+    # Cliente Industrial (cliente marcado + 3 pailas = 2 señales >= 2 -> Industrial) -> $0
+    cl_ind = clasificar_comercial_industrial(
+        vendedor_industrial=False,
+        cliente_industrial=True,
+        lista_industrial=False,
+        litros_industriales=Decimal("57"),
+    )
+    assert cl_ind.clasificacion == INDUSTRIAL
+    bf_ind = calcular_factura(
+        replace(
+            inputs(
+                orden=ord_paila,
+                lineas=[ln_3_pailas],
+                descuentos_recompra=[r_rec_paila],
+                orden_anterior=ord_ant,
+                orden_anterior_vincs=[vinc_ant],
+                price_resolver=pr,
+            ),
+            cliente_es_industrial=(cl_ind.clasificacion == INDUSTRIAL),
+        )
+    )
+    assert bf_ind.total_descuentos == Decimal("0.00")
+
+    # Endpoint de configuración de parámetros industriales
+    repo_mem = InMemoryRepository()
+    admin = {
+        "email": "admin@lubrikca.com",
+        "nombre": "Admin",
+        "rol": "admin",
+        "permisos": efectivos("admin"),
+    }
+    tc = TestClient(app)
+    with (
+        patch("cxc.web.app.get_current_user_from_cookie", return_value=admin),
+        patch("cxc.web.app.get_repo", return_value=repo_mem),
+    ):
+        r_post = tc.post(
+            "/api/config/clasificacion-industrial-parametros",
+            json={
+                "criterios_minimos": 3,
+                "umbral_litros": 37.84,
+                "usar_cliente": True,
+                "usar_vendedor": True,
+                "usar_lista": False,
+                "usar_volumen": True,
+            },
+        )
+        assert r_post.status_code == 200
+        r_get = tc.get("/api/config/clasificacion-industrial-parametros")
+        assert r_get.status_code == 200
+        body = r_get.json()
+        assert body["criterios_minimos"] == 3
+        assert body["umbral_litros"] == 37.84
+        assert body["usar_lista"] is False
+
+
+def test_contado_total_neto_iva_aplica_si_orden_ves_se_paga_por_neto_ruta_binance() -> None:
+    """Si una orden nació a precio VES (el más alto, ej. $1,000 VES vs $600 USD en ruta Binance)
+    y el cliente paga dentro de ventana el 100% del neto de la ruta Binance ($600 - 8% = $552 +
+    IVA 16% = $640.32), el descuento de Contado aplica igualmente aunque el precio VES sea mayor.
+    """
+    from cxc.models import DescuentoDiferencialCambiario
+
+    pr = resolver(precios_ambas_listas("CAJA_VES", ves="100", usd="60"))
+    r_pp_8 = DescuentoProntoPago(
+        regla_id="PP_GLOBAL_CAJA_08",
+        marca="GLOBAL OIL",
+        categoria="CAJA",
+        tipo_descuento=TipoDescuento.CONTADO,
+        porcentaje=Decimal("0.08"),
+        vigencia_desde=date(2026, 1, 1),
+        monedas_aplicables="USD",
+        pago_previo_moneda="total_neto_iva",
+        ventana_pago_tipo="entrega",
+        ventana_pago_dias=3,
+        aplica_a="linea",
+    )
+    r_dif = DescuentoDiferencialCambiario(
+        regla_id="DIF_35",
+        tipo_diferencial="fijo_35_ves_usd",
+        porcentaje_fijo=Decimal("0.35"),
+        listas_aplicables="LISTAS_VES",
+        vigencia_desde=date(2026, 1, 1),
+        activo=True,
+    )
+    ord_ves = b.orden(
+        "SO_VES_BIN",
+        fecha=date(2026, 9, 5),
+        fecha_entrega=date(2026, 9, 5),
+        lista="5",  # Lista VES
+        monto_total="1000",
+    )
+    ln = b.linea(
+        "L_VB",
+        so_id="SO_VES_BIN",
+        producto="CAJA_VES",
+        marca="GLOBAL OIL",
+        categoria="COMERCIAL",
+        presentacion_odoo="CAJA",
+        cantidad="10",
+        precio="100",
+    )
+    # Neto ruta Binance: $600 - 8% ($48) = $552 sin IVA -> con IVA 16% = $640.32 USD
+    vinc_bin = b.vinculacion(
+        vinc_id="V_VB",
+        pago_id="P_VB",
+        so_id="SO_VES_BIN",
+        monto_aplicado="640.32",
+        hora=datetime(2026, 9, 6, 11, 0),
+        moneda_abono=Moneda.USD,
+        tipo_tasa_abono=TipoTasa.BCV,
+    )
+    bf = calcular_factura(
+        inputs(
+            orden=ord_ves,
+            lineas=[ln],
+            abonos=[(vinc_bin, b.metodo(moneda=Moneda.USD, es_contado=True))],
+            descuentos=[r_pp_8],
+            descuentos_diferencial=[r_dif],
+            price_resolver=pr,
+            engine_config=CFG_IVA,
+            fecha_calculo=date(2026, 9, 6),
+        )
+    )
+    origenes = {d.origen for d in bf.descuentos_detalle}
+    assert "contado" in origenes
+    assert any(
+        "confirmado" in d.descripcion for d in bf.descuentos_detalle if d.origen == "contado"
+    )

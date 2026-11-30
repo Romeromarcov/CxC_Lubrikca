@@ -49,6 +49,67 @@ def _attr(obj: Any, campo: str, default: Any = None) -> Any:
     return getattr(obj, campo, default)
 
 
+def items_motor_de_bandeja(
+    bandeja: Any,
+    proyectados: Sequence[dict[str, Any]] | None = None,
+) -> list[Any]:
+    """Construye la lista completa de descuentos sugeridos por el motor para una orden.
+
+    - Incluye ``bandeja.descuentos_detalle`` y, si ``bandeja.ncs_calculadas`` supera lo ya
+      presente en ``descuentos_detalle`` con origen ``primera_compra``/``recurrente``,
+      agrega el remanente para que nunca se duplique ni quede fuera de exclusión individual.
+    - Si se pasan ``proyectados`` (ej. de ``conceptos_descuento_teorico`` en órdenes aún sin
+      pago donde Contado está proyectado), agrega los orígenes que todavía no estén en
+      ``descuentos_detalle`` marcados con ``proyectado=True``.
+    """
+    items: list[Any] = list(getattr(bandeja, "descuentos_detalle", None) or []) if bandeja else []
+    nc_en_detalle = sum(
+        (
+            _dec(_attr(d, "monto", 0))
+            for d in items
+            if str(_attr(d, "origen", "") or "").strip().lower()
+            in ("primera_compra", "recurrente")
+        ),
+        Decimal("0"),
+    )
+    nc_calc = _dec(getattr(bandeja, "ncs_calculadas", 0)) if bandeja is not None else Decimal("0")
+    if nc_calc > nc_en_detalle + Decimal("0.01"):
+        items.append(
+            {
+                "origen": "primera_compra",
+                "regla_id": "",
+                "descripcion": "Obsequio / Promo Primera Compra",
+                "monto": q2(nc_calc - nc_en_detalle),
+                "proyectado": False,
+            }
+        )
+
+    if proyectados:
+        origenes_presentes = {
+            str(_attr(d, "origen", "") or "").strip().lower() for d in items
+        }
+        for cp in proyectados:
+            if not isinstance(cp, dict):
+                continue
+            org_cp = str(cp.get("origen") or "").strip()
+            monto_cp = q2(_dec(cp.get("monto", 0)))
+            if not org_cp or monto_cp <= Decimal("0") or org_cp.lower() in origenes_presentes:
+                continue
+            items.append(
+                {
+                    "origen": org_cp,
+                    "regla_id": str(cp.get("regla_id") or "").strip(),
+                    "descripcion": str(cp.get("concepto") or org_cp).strip(),
+                    "monto": monto_cp,
+                    "porcentaje": cp.get("porcentaje"),
+                    "componentes": cp.get("componentes"),
+                    "proyectado": True,
+                }
+            )
+            origenes_presentes.add(org_cp.lower())
+    return items
+
+
 def _normalizar_motor_item(item: Any) -> dict[str, Any]:
     origen = str(_attr(item, "origen", "") or "").strip()
     regla_id = str(_attr(item, "regla_id", "") or "").strip()
@@ -58,6 +119,7 @@ def _normalizar_motor_item(item: Any) -> dict[str, Any]:
     pct_float = float(pct_raw) if pct_raw is not None else None
     base_raw = _attr(item, "base", None)
     base_float = float(q2(_dec(base_raw))) if base_raw is not None else None
+    proyectado = bool(_attr(item, "proyectado", False))
     return {
         "origen": origen,
         "regla_id": regla_id,
@@ -65,6 +127,7 @@ def _normalizar_motor_item(item: Any) -> dict[str, Any]:
         "porcentaje": pct_float,
         "base": base_float,
         "monto_usd": float(monto),
+        "proyectado": proyectado,
     }
 
 
@@ -104,6 +167,7 @@ def _expandir_motor_items(descuentos_motor: Sequence[Any]) -> list[dict[str, Any
             except ValueError:
                 comps = None
         origen_padre = str(_attr(raw, "origen", "") or "").strip()
+        es_proy = bool(_attr(raw, "proyectado", False))
         if isinstance(comps, list) and len(comps) > 1:
             for c in comps:
                 if not isinstance(c, dict):
@@ -121,6 +185,7 @@ def _expandir_motor_items(descuentos_motor: Sequence[Any]) -> list[dict[str, Any
                         "porcentaje": float(_dec(pct_c)) if pct_c not in (None, "") else None,
                         "base": float(q2(_dec(base_c))) if base_c not in (None, "") else None,
                         "monto_usd": float(monto_c),
+                        "proyectado": es_proy,
                     }
                 )
         else:
@@ -159,6 +224,7 @@ def aplicar_ajustes_a_descuentos_orden(
     tot_motor_orig = Decimal("0")
     tot_excluido = Decimal("0")
     tot_motor_vigente = Decimal("0")
+    tot_proyectado_excluido = Decimal("0")
 
     for it in _expandir_motor_items(descuentos_motor):
         monto_dec = q2(_dec(it["monto_usd"]))
@@ -169,11 +235,16 @@ def aplicar_ajustes_a_descuentos_orden(
             aj_excl = excl_exact.get(("", rid_l))
 
         excluido = aj_excl is not None
-        tot_motor_orig += monto_dec
-        if excluido:
-            tot_excluido += monto_dec
+        es_proyectado = bool(it.get("proyectado", False))
+        if es_proyectado:
+            if excluido:
+                tot_proyectado_excluido += monto_dec
         else:
-            tot_motor_vigente += monto_dec
+            tot_motor_orig += monto_dec
+            if excluido:
+                tot_excluido += monto_dec
+            else:
+                tot_motor_vigente += monto_dec
 
         motor_items.append(
             {
@@ -211,6 +282,7 @@ def aplicar_ajustes_a_descuentos_orden(
         "total_motor_original": float(q2(tot_motor_orig)),
         "total_motor_vigente": float(q2(tot_motor_vigente)),
         "total_excluido": float(q2(tot_excluido)),
+        "total_proyectado_excluido": float(q2(tot_proyectado_excluido)),
         "total_especial": float(q2(tot_especial)),
         "total_descuento_ajustado": float(tot_ajustado),
         "tiene_ajustes": bool(count_excl > 0 or len(especiales) > 0),
@@ -468,3 +540,84 @@ class ServicioAjustesDescuentos:
         if row is None:
             raise LookupError(f"Ajuste #{ajuste_id} activo no encontrado para {so}.")
         return _row_ajuste_a_dict(row)
+
+    def sincronizar_exclusiones_motor(
+        self,
+        *,
+        so_id: str,
+        excluidos: Sequence[dict[str, Any]],
+        motivo: str = "",
+        actor: str = "usuario",
+    ) -> list[dict[str, Any]]:
+        """Sincroniza en lote las casillas «No aplica» de descuentos sugeridos por el motor."""
+        so = str(so_id or "").strip()
+        if not so:
+            raise LookupError("Orden inválida.")
+        if not self.limpieza_activa():
+            raise AjusteDescuentoDeshabilitado(
+                "El ajuste de descuentos en órdenes está deshabilitado en Configuración."
+            )
+        with self._engine.connect() as conn_chk:
+            existe = conn_chk.execute(
+                select(ordenes_venta.c.so_id).where(ordenes_venta.c.so_id == so)
+            ).first()
+            if existe is None:
+                raise LookupError(f"Orden {so} no encontrada en ordenes_venta.")
+
+        deseados: dict[tuple[str, str], tuple[str, str]] = {}
+        for raw in excluidos or ():
+            org = str(raw.get("descuento_origen") or raw.get("origen") or "").strip()
+            rid = str(raw.get("regla_id") or "").strip()
+            if not org and not rid:
+                continue
+            deseados[(org.lower(), rid.lower())] = (org, rid)
+
+        ahora = datetime.now()
+        actor_clean = actor.strip() or "usuario"
+        motivo_clean = (motivo or "Marcado como no aplicable en Detalle de Orden").strip()
+
+        with self._engine.begin() as conn:
+            activos = conn.execute(
+                select(orden_descuentos_ajustes).where(
+                    orden_descuentos_ajustes.c.so_id == so,
+                    orden_descuentos_ajustes.c.accion == ACCION_EXCLUIR_MOTOR,
+                    orden_descuentos_ajustes.c.activo.is_(True),
+                )
+            ).all()
+            activos_por_clave: dict[tuple[str, str], Any] = {}
+            for r in activos:
+                k = (
+                    str(r.descuento_origen or "").strip().lower(),
+                    str(r.regla_id or "").strip().lower(),
+                )
+                activos_por_clave[k] = r
+                if k not in deseados:
+                    conn.execute(
+                        update(orden_descuentos_ajustes)
+                        .where(orden_descuentos_ajustes.c.ajuste_id == int(r.ajuste_id))
+                        .values(activo=False, anulado_por=actor_clean, anulado_en=ahora)
+                    )
+
+            for k, (org_orig, rid_orig) in deseados.items():
+                if k in activos_por_clave:
+                    continue
+                conn.execute(
+                    insert(orden_descuentos_ajustes).values(
+                        so_id=so,
+                        accion=ACCION_EXCLUIR_MOTOR,
+                        descuento_origen=org_orig,
+                        regla_id=rid_orig,
+                        tipo_valor="exclusion",
+                        porcentaje=None,
+                        monto_usd=None,
+                        descripcion=f"No aplica: {org_orig or rid_orig}",
+                        motivo=motivo_clean,
+                        activo=True,
+                        creado_por=actor_clean,
+                        creado_en=ahora,
+                        anulado_por="",
+                        anulado_en=None,
+                    )
+                )
+
+        return self.listar_por_so(so, solo_activos=True)

@@ -14,6 +14,7 @@ from cxc.ajustes_descuentos import (
     AjusteDescuentoError,
     ServicioAjustesDescuentos,
     aplicar_ajustes_a_descuentos_orden,
+    items_motor_de_bandeja,
 )
 from cxc.permisos import tiene
 
@@ -57,10 +58,14 @@ def _invalidar_caches_ventas() -> None:
     try:
         from cxc.web import app as _app
 
-        _app._VENTAS_CACHE["data"] = None
-        _app._VENTAS_CACHE["timestamp"] = 0.0
-        _app._SALDOS_REALES_CACHE["data"] = None
-        _app._SALDOS_REALES_CACHE["timestamp"] = 0.0
+        for _attr in ("_VENTAS_CACHE", "_REPORTE_SALDOS_CACHE", "_SALDOS_REALES_CACHE"):
+            _cache = getattr(_app, _attr, None)
+            if isinstance(_cache, dict):
+                _cache["data"] = None
+                _cache["timestamp"] = 0.0
+        _aud_cache = getattr(_app, "_AUDITORIA_CONSOLIDADA_CACHE", None)
+        if isinstance(_aud_cache, dict):
+            _aud_cache.clear()
     except Exception:
         pass
 
@@ -85,6 +90,12 @@ class LimpiezaToggleIn(BaseModel):
 class ExcluirMotorIn(BaseModel):
     descuento_origen: str = ""
     regla_id: str = ""
+    motivo: str = ""
+
+
+class SincronizarExclusionesIn(BaseModel):
+    excluidos: list[ExcluirMotorIn] = []
+    exclusiones: list[ExcluirMotorIn] | None = None
     motivo: str = ""
 
 
@@ -120,7 +131,7 @@ def _payload_orden(so_id: str, repo: Any, srv: ServicioAjustesDescuentos) -> dic
         if bandeja and float(bandeja.precio_base_calculado or 0) > 0
         else float(orden.monto_total or 0)
     )
-    descuentos_motor = list(bandeja.descuentos_detalle) if bandeja else []
+    descuentos_motor = items_motor_de_bandeja(bandeja)
     historial = srv.listar_por_so(so_id, solo_activos=False)
     activos = [a for a in historial if a.get("activo")]
     calc = aplicar_ajustes_a_descuentos_orden(descuentos_motor, subtotal_base, activos)
@@ -280,3 +291,48 @@ def anular_ajuste_descuento_orden(
     _invalidar_caches_ventas()
     payload = _payload_orden(so_id, get_repo(), srv)
     return {"ok": True, "anulado": ajuste, **payload}
+
+
+@router.post("/api/ordenes/{so_id}/ajustes-descuentos/sincronizar-exclusiones")
+def sincronizar_exclusiones_motor_orden(
+    so_id: str,
+    body: SincronizarExclusionesIn,
+    srv: AjustesDep,
+    cxc_session: str | None = Cookie(default=None),
+) -> dict[str, Any]:
+    """Sincroniza desde el Detalle de Orden qué descuentos sugeridos NO aplican."""
+    from cxc.web.app import get_repo
+
+    user = _usuario_ajustes(cxc_session, *PERMISOS_EXCLUIR_MOTOR)
+    repo = get_repo()
+    try:
+        lista_excl = body.exclusiones if body.exclusiones is not None else body.excluidos
+        activos = srv.sincronizar_exclusiones_motor(
+            so_id=so_id,
+            excluidos=[
+                {"descuento_origen": x.descuento_origen, "regla_id": x.regla_id}
+                for x in lista_excl
+            ],
+            motivo=body.motivo,
+            actor=_actor_ajustes(user),
+        )
+    except AjusteDescuentoDeshabilitado as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except AjusteDescuentoError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    # Si la orden tenía una marca global heredada en ``descuentos_no_otorgados``
+    # y el usuario acaba de actualizar las casillas individuales, se limpia la
+    # marca global heredada para que mande exactamente la selección por descuento.
+    try:
+        clear_fn = getattr(repo, "clear_descuento_no_otorgado", None)
+        if callable(clear_fn):
+            clear_fn(so_id)
+    except Exception:
+        pass
+
+    _invalidar_caches_ventas()
+    payload = _payload_orden(so_id, repo, srv)
+    return {"ok": True, "activos": activos, **payload}

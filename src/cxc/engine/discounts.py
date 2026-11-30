@@ -843,8 +843,8 @@ def _con_pista_por_precio(inp: EngineInputs) -> EngineInputs:
     en_usd = Decimal("0")
     try:
         for ln in inp.lineas:
-            if ln.descuento >= Decimal("99.9"):
-                continue  # obsequio: no representa el precio de lista
+            if _es_linea_obsequio_aplicada(ln):
+                continue  # obsequio (precio $0 o dcto >= 99%): no representa el precio de lista
             cantidad = _cantidad_efectiva(inp, ln)
             cobrado += ln.precio_unitario * cantidad
             bruto = replace(inp, base_con_descuento_de_linea=False)
@@ -956,16 +956,25 @@ def _precio_unitario_linea(inp: EngineInputs, linea: LineaOrden, lista: str) -> 
     return precio * _factor_descuento_de_linea(inp, linea)
 
 
+def _es_linea_obsequio_aplicada(linea: LineaOrden) -> bool:
+    """True si la línea ya trae el obsequio aplicado manualmente en la orden:
+    descuento >= 99% (99%, 99.9%, 99.99%, 100%) o precio unitario <= $0 con cantidad > 0.
+    """
+    if linea.descuento >= Decimal("99"):
+        return True
+    return linea.cantidad > Decimal("0") and linea.precio_unitario <= Decimal("0")
+
+
 def _factor_descuento_de_linea(inp: EngineInputs, linea: LineaOrden) -> Decimal:
     """``1 - descuento/100`` de la linea, para llevar el precio al monto real de la orden.
 
-    Un obsequio (descuento >= 99,9%) NO se toca: el motor lo valora a precio completo para
+    Un obsequio (descuento >= 99%) NO se toca: el motor lo valora a precio completo para
     poder calcular su NC. Tampoco las ordenes historicas, que traen su propia lista.
     """
     if not inp.base_con_descuento_de_linea or inp.orden_es_historica:
         return Decimal("1")
     d = linea.descuento
-    if d <= Decimal("0") or d >= Decimal("99.9"):
+    if d <= Decimal("0") or d >= Decimal("99"):
         return Decimal("1")
     return Decimal("1") - d / Decimal("100")
 
@@ -1116,7 +1125,7 @@ def _evaluar_promociones_producto(
         if best_promo.regalo_tipo == "conjunto":
             cant_regalo = _unidades_regalo_promo(best_promo, best_units)
             ya_regalo_en_orden = any(
-                ln.producto in lista_prod and ln.descuento >= Decimal("99.9") for ln in inp.lineas
+                ln.producto in lista_prod and _es_linea_obsequio_aplicada(ln) for ln in inp.lineas
             )
             nc_acum = Decimal("0")
             if not ya_regalo_en_orden and cant_regalo > Decimal("0"):
@@ -1124,7 +1133,7 @@ def _evaluar_promociones_producto(
                     matching_lines = [ln for ln in inp.lineas if ln.producto == prod]
                     if matching_lines:
                         for ln in matching_lines:
-                            if ln.descuento < Decimal("99.9"):
+                            if not _es_linea_obsequio_aplicada(ln):
                                 nc_acum += min(ln.cantidad, cant_regalo) * ln.precio_unitario
             nc = _aplicar_tope_regla(best_promo, nc_acum)
             if nc > 0:
@@ -1155,7 +1164,7 @@ def _evaluar_promociones_producto(
                         x.strip() for x in p.productos.split(",") if x.strip()
                     }
             gifted_in_lines = any(
-                ln.descuento >= Decimal("99.9")
+                _es_linea_obsequio_aplicada(ln)
                 for ln in inp.lineas
                 if ln.producto in productos_ya_regalables
             )
@@ -1165,7 +1174,7 @@ def _evaluar_promociones_producto(
                     (ln, promo, _unidades_regalo_promo(promo, u_cal))
                     for promo, u_cal, prods in productos_por_promo
                     for ln in inp.lineas
-                    if ln.producto in prods and ln.descuento < Decimal("99.9")
+                    if ln.producto in prods and not _es_linea_obsequio_aplicada(ln)
                 ]
                 candidatos = [c for c in candidatos if c[2] > Decimal("0")]
                 if candidatos:
@@ -1430,7 +1439,15 @@ def _calcular_componentes(
         nc, detalle_nc = _evaluar_promociones_producto(
             promos_activas, inp, lista, fallback_industrial=True
         )
+        mejor_rec: Any = None
+        reglas_recompra_subtotal_sel: dict[str, Any] = {}
+        indices_por_regla_rec: dict[str, list[int]] = {}
+        reducciones_rec: list[tuple[list[int], Decimal]] = []
     else:
+        mejor_rec = None
+        reglas_recompra_subtotal_sel = {}
+        indices_por_regla_rec = {}
+        reducciones_rec = []
         recompras_activas = [
             r
             for r in descuentos_recompra_ok
@@ -1497,7 +1514,7 @@ def _calcular_componentes(
                 ]
                 fecha_liq_ant = max(fechas_pago_ant) if fechas_pago_ant else None
 
-                for ln in inp.lineas:
+                for idx_ln, ln in enumerate(inp.lineas):
                     for rc in recompras_activas:
                         if _excluida_por_producto(rc.productos_excluidos, ln.producto):
                             continue
@@ -1558,6 +1575,7 @@ def _calcular_componentes(
 
                         if marca_ok and cat_ok and ventana_ok:
                             lineas_por_regla.setdefault(rc.regla_id, []).append(ln)
+                            indices_por_regla_rec.setdefault(rc.regla_id, []).append(idx_ln)
                             total_por_regla[rc.regla_id] = total_por_regla.get(
                                 rc.regla_id, Decimal("0")
                             ) + _medir_linea_en_unidad(inp, ln, rc.unidad_medida)
@@ -1570,10 +1588,12 @@ def _calcular_componentes(
                         or (rc.porcentaje, rc.monto_fijo) > (mejor.porcentaje, mejor.monto_fijo)
                     ):
                         mejor = rc
+                mejor_rec = mejor
                 componentes_recompra: list[dict[str, Any]] = []
                 if mejor is not None:
                     if getattr(mejor, "aplica_a", "linea") == "subtotal":
                         reglas_recompra_subtotal[mejor.regla_id] = mejor
+                        reglas_recompra_subtotal_sel[mejor.regla_id] = mejor
                     else:
                         base_rec = sum(
                             (
@@ -1584,6 +1604,9 @@ def _calcular_componentes(
                         )
                         aporte_rec = _calcular_aporte_monetario(mejor, base_rec, mejor.porcentaje)
                         recompra_monto += aporte_rec
+                        reducciones_rec.append(
+                            (indices_por_regla_rec.get(mejor.regla_id, []), q2(aporte_rec))
+                        )
                         componentes_recompra.append(
                             {
                                 "regla_id": mejor.regla_id,
@@ -1602,6 +1625,7 @@ def _calcular_componentes(
                         regla_subtotal, precio_base, regla_subtotal.porcentaje
                     )
                     recompra_monto += aporte_rs
+                    reducciones_rec.append((list(range(len(inp.lineas))), q2(aporte_rs)))
                     componentes_recompra.append(
                         {
                             "regla_id": regla_subtotal.regla_id,
@@ -1675,6 +1699,7 @@ def _calcular_componentes(
     ) and inp.orden.fecha_entrega is not None
     def _evaluar_contado(
         como_usd: bool,
+        base_por_idx: dict[int, Decimal] | None = None,
     ) -> tuple[Decimal, DescuentoMarcaCategoria | None, str]:
         """Contado proyectado y regla dominante; ``como_usd`` fuerza evaluar el pago como USD."""
         contado_proy = Decimal("0")
@@ -1818,7 +1843,7 @@ def _calcular_componentes(
         reglas_contado_subtotal: dict[str, Any] = {}
         aportes_por_regla_pp: dict[str, Decimal] = {}
         reglas_pp_map: dict[str, DescuentoMarcaCategoria] = {}
-        for ln in inp.lineas:
+        for idx_pp, ln in enumerate(inp.lineas):
             d = descuento_vigente(
                 descuentos_en_ventana,
                 marca=ln.resolved_marca,
@@ -1845,17 +1870,27 @@ def _calcular_componentes(
                     if existente is None or d.porcentaje > existente.porcentaje:
                         reglas_contado_subtotal[d.regla_id] = d
                 else:
-                    aportes_por_regla_pp[d.regla_id] = aportes_por_regla_pp.get(
-                        d.regla_id, Decimal("0")
-                    ) + _precio_linea(inp, ln, lista)
+                    precio_ln_pp = (
+                        base_por_idx[idx_pp]
+                        if base_por_idx is not None
+                        else _precio_linea(inp, ln, lista)
+                    )
+                    aportes_por_regla_pp[d.regla_id] = (
+                        aportes_por_regla_pp.get(d.regla_id, Decimal("0")) + precio_ln_pp
+                    )
 
         for rid_pp, base_pp in aportes_por_regla_pp.items():
             reg_pp = reglas_pp_map[rid_pp]
-            contado_proy += _calcular_aporte_monetario(reg_pp, base_pp, reg_pp.porcentaje)
+            contado_proy += q2(_calcular_aporte_monetario(reg_pp, base_pp, reg_pp.porcentaje))
 
+        subtotal_base_pp = (
+            sum(base_por_idx.values(), Decimal("0")) if base_por_idx is not None else precio_base
+        )
         for regla_subtotal in reglas_contado_subtotal.values():
-            contado_proy += _calcular_aporte_monetario(
-                regla_subtotal, precio_base, regla_subtotal.porcentaje
+            contado_proy += q2(
+                _calcular_aporte_monetario(
+                    regla_subtotal, subtotal_base_pp, regla_subtotal.porcentaje
+                )
             )
 
         if ignorar_pago_previo and not inp.abonos and inp.orden.fecha_entrega is not None:
@@ -1899,7 +1934,6 @@ def _calcular_componentes(
     # presentación/categoría_madre, mismo criterio que Contado/Recompra).
     volumen_desc = Decimal("0.0")
     detalle_volumen: DescuentoAplicado | None = None
-    detalles_vol = []
 
     def _match_marca_vol(regla_marca: str, marca_linea: str) -> bool:
         if not regla_marca or regla_marca == "*":
@@ -2020,9 +2054,9 @@ def _calcular_componentes(
 
         cat_desc_vol = (r.categorias_descuento or "").strip()
         if cat_desc_vol and cat_desc_vol.upper() not in _CATEGORIAS_TODAS:
-            lineas_beneficio = [
-                ln
-                for ln in inp.lineas
+            pares_beneficio = [
+                (idx_ln, ln)
+                for idx_ln, ln in enumerate(inp.lineas)
                 if not _excluida_por_producto(r.productos_excluidos, ln.producto)
                 and _match_marca_vol(r.marca, ln.resolved_marca)
                 and _match_categoria(
@@ -2033,7 +2067,15 @@ def _calcular_componentes(
                 )
             ]
         else:
-            lineas_beneficio = matching_lines
+            pares_beneficio = [
+                (idx_ln, ln)
+                for idx_ln, ln in enumerate(inp.lineas)
+                if _match_marca_vol(r.marca, ln.resolved_marca)
+                and _match_categoria_vol(r.categoria, ln)
+                and not _excluida_por_producto(r.productos_excluidos, ln.producto)
+            ]
+        lineas_beneficio = [ln for _, ln in pares_beneficio]
+        indices_beneficio = [idx_ln for idx_ln, _ in pares_beneficio]
 
         if not lineas_beneficio and getattr(r, "aplica_a", "linea") != "subtotal":
             continue
@@ -2057,6 +2099,7 @@ def _calcular_componentes(
             {
                 "regla": r,
                 "lineas": lineas_beneficio,
+                "indices": indices_beneficio,
                 "especificidad": _especificidad_vol(r),
                 "tag": tag,
             }
@@ -2073,22 +2116,6 @@ def _calcular_componentes(
         else:
             candidatas_linea.append(c)
 
-    componentes_vol: list[dict[str, Any]] = []
-    for regla_subtotal, tag in reglas_vol_subtotal.values():
-        aporte = _calcular_aporte_monetario(regla_subtotal, precio_base, regla_subtotal.porcentaje)
-        volumen_desc += aporte
-        detalles_vol.append(tag)
-        componentes_vol.append(
-            {
-                "regla_id": getattr(regla_subtotal, "regla_id", ""),
-                "descripcion": tag,
-                "monto": str(q2(aporte)),
-                "porcentaje": str(regla_subtotal.porcentaje),
-                "base": str(q2(precio_base)),
-                "alcance": "subtotal de la orden",
-            }
-        )
-
     def _sort_key_vol(item: dict[str, Any]) -> tuple[Any, ...]:
         reg_item: DescuentoVolumen = item["regla"]
         modo = (reg_item.modo_desempate or "mayor_pct").strip().lower()
@@ -2097,47 +2124,82 @@ def _calcular_componentes(
         return (reg_item.porcentaje, reg_item.monto_fijo, item["especificidad"])
 
     candidatas_linea.sort(key=_sort_key_vol, reverse=True)
-    lineas_reclamadas: set[str] = set()
-    for c in candidatas_linea:
-        lineas_libres = [ln for ln in c["lineas"] if ln.linea_id not in lineas_reclamadas]
-        if not lineas_libres:
-            continue
-        subt_libre = sum((_precio_linea(inp, ln, lista) for ln in lineas_libres), Decimal("0"))
-        if subt_libre <= 0:
-            continue
-        aporte_linea = _calcular_aporte_monetario(c["regla"], subt_libre, c["regla"].porcentaje)
-        volumen_desc += aporte_linea
-        detalles_vol.append(c["tag"])
-        componentes_vol.append(
-            {
-                "regla_id": getattr(c["regla"], "regla_id", ""),
-                "descripcion": c["tag"],
-                "monto": str(q2(aporte_linea)),
-                "porcentaje": str(c["regla"].porcentaje),
-                "base": str(q2(subt_libre)),
-                "alcance": f"subtotal sin IVA ({len(lineas_libres)} línea(s) calificables)",
-            }
-        )
-        lineas_reclamadas.update(ln.linea_id for ln in lineas_libres)
 
-    if volumen_desc > 0:
-        detalle_volumen = DescuentoAplicado(
+    def _calcular_volumen_con_bases(
+        bases_idx: dict[int, Decimal],
+    ) -> tuple[Decimal, DescuentoAplicado | None, list[tuple[list[int], Decimal]]]:
+        vol_acc = Decimal("0.0")
+        det_tags: list[str] = []
+        comps_v: list[dict[str, Any]] = []
+        reds_v: list[tuple[list[int], Decimal]] = []
+        sub_base_v = sum(bases_idx.values(), Decimal("0"))
+        all_idxs_v = list(bases_idx.keys())
+        for regla_subtotal, tag in reglas_vol_subtotal.values():
+            aporte = q2(
+                _calcular_aporte_monetario(regla_subtotal, sub_base_v, regla_subtotal.porcentaje)
+            )
+            if aporte > Decimal("0"):
+                vol_acc += aporte
+                det_tags.append(tag)
+                reds_v.append((all_idxs_v, aporte))
+                comps_v.append(
+                    {
+                        "regla_id": getattr(regla_subtotal, "regla_id", ""),
+                        "descripcion": tag,
+                        "monto": str(q2(aporte)),
+                        "porcentaje": str(regla_subtotal.porcentaje),
+                        "base": str(q2(sub_base_v)),
+                        "alcance": "subtotal de la orden",
+                    }
+                )
+        idxs_reclamadas: set[int] = set()
+        for c in candidatas_linea:
+            idxs_libres = [i for i in c["indices"] if i not in idxs_reclamadas]
+            if not idxs_libres:
+                continue
+            subt_libre = sum((bases_idx[i] for i in idxs_libres), Decimal("0"))
+            if subt_libre <= Decimal("0"):
+                continue
+            aporte_linea = q2(
+                _calcular_aporte_monetario(c["regla"], subt_libre, c["regla"].porcentaje)
+            )
+            if aporte_linea > Decimal("0"):
+                vol_acc += aporte_linea
+                det_tags.append(c["tag"])
+                reds_v.append((idxs_libres, aporte_linea))
+                comps_v.append(
+                    {
+                        "regla_id": getattr(c["regla"], "regla_id", ""),
+                        "descripcion": c["tag"],
+                        "monto": str(q2(aporte_linea)),
+                        "porcentaje": str(c["regla"].porcentaje),
+                        "base": str(q2(subt_libre)),
+                        "alcance": f"subtotal sin IVA ({len(idxs_libres)} línea(s) calificables)",
+                    }
+                )
+            idxs_reclamadas.update(idxs_libres)
+        if vol_acc <= Decimal("0"):
+            return Decimal("0"), None, []
+        det_obj = DescuentoAplicado(
             origen="volumen",
-            descripcion="Dcto volumen " + ", ".join(detalles_vol),
-            monto=q2(volumen_desc),
-            regla_id=(
-                str(componentes_vol[0]["regla_id"]) if len(componentes_vol) == 1 else ""
-            ),
+            descripcion="Dcto volumen " + ", ".join(det_tags),
+            monto=q2(vol_acc),
+            regla_id=(str(comps_v[0]["regla_id"]) if len(comps_v) == 1 else ""),
             porcentaje=(
-                Decimal(str(componentes_vol[0]["porcentaje"]))
-                if len(componentes_vol) == 1
-                else None
+                Decimal(str(comps_v[0]["porcentaje"])) if len(comps_v) == 1 else None
             ),
-            base=(
-                Decimal(str(componentes_vol[0]["base"])) if len(componentes_vol) == 1 else None
-            ),
-            componentes=componentes_vol,
+            base=(Decimal(str(comps_v[0]["base"])) if len(comps_v) == 1 else None),
+            componentes=comps_v,
         )
+        return q2(vol_acc), det_obj, reds_v
+
+    bases_iniciales_orden = {
+        idx_i: _precio_linea(inp, ln_i, lista) for idx_i, ln_i in enumerate(inp.lineas)
+    }
+    volumen_desc, detalle_volumen, reducciones_vol = _calcular_volumen_con_bases(
+        bases_iniciales_orden
+    )
+    if volumen_desc > 0:
         excl_vol_rec = next(
             (
                 ex
@@ -2203,9 +2265,8 @@ def _calcular_componentes(
             descuentos_producto_filtrados.append(rp)
 
         reglas_producto_subtotal: dict[str, Any] = {}
-        detalles_prod = []
-        componentes_prod: list[dict[str, Any]] = []
-        for ln in inp.lineas:
+        lineas_producto_match: list[tuple[int, LineaOrden, Any]] = []
+        for idx_pr, ln in enumerate(inp.lineas):
             d_prod = descuento_producto_vigente(
                 descuentos_producto_filtrados,
                 marca=ln.resolved_marca,
@@ -2225,55 +2286,209 @@ def _calcular_componentes(
                     if existente is None or d_prod.porcentaje > existente.porcentaje:
                         reglas_producto_subtotal[d_prod.regla_id] = d_prod
                 else:
-                    base_ln = _precio_linea(inp, ln, lista)
-                    aporte_ln = _calcular_aporte_monetario(d_prod, base_ln, d_prod.porcentaje)
-                    producto_desc += aporte_ln
-                    etq_pr = (d_prod.etiqueta or "").strip()
-                    lbl_pr = f"{etq_pr} {ln.producto}" if etq_pr else f"{ln.producto}"
-                    detalles_prod.append(f"{lbl_pr}: {d_prod.porcentaje * 100}%")
-                    componentes_prod.append(
-                        {
-                            "regla_id": getattr(d_prod, "regla_id", ""),
-                            "descripcion": lbl_pr,
-                            "monto": str(q2(aporte_ln)),
-                            "porcentaje": str(d_prod.porcentaje),
-                            "base": str(q2(base_ln)),
-                            "alcance": "subtotal sin IVA (producto calificable)",
-                        }
-                    )
+                    lineas_producto_match.append((idx_pr, ln, d_prod))
+    else:
+        reglas_producto_subtotal = {}
+        lineas_producto_match = []
 
+    def _calcular_producto_con_bases(
+        bases_idx: dict[int, Decimal],
+    ) -> tuple[Decimal, DescuentoAplicado | None, list[tuple[list[int], Decimal]]]:
+        if not lineas_producto_match and not reglas_producto_subtotal:
+            return Decimal("0"), None, []
+        prod_acc = Decimal("0")
+        detalles_prod: list[str] = []
+        componentes_prod: list[dict[str, Any]] = []
+        reds_pr: list[tuple[list[int], Decimal]] = []
+        for idx_pr, ln, d_prod in lineas_producto_match:
+            base_ln = bases_idx[idx_pr]
+            aporte_ln = q2(_calcular_aporte_monetario(d_prod, base_ln, d_prod.porcentaje))
+            if aporte_ln > Decimal("0"):
+                prod_acc += aporte_ln
+                reds_pr.append(([idx_pr], aporte_ln))
+                etq_pr = (d_prod.etiqueta or "").strip()
+                lbl_pr = f"{etq_pr} {ln.producto}" if etq_pr else f"{ln.producto}"
+                detalles_prod.append(f"{lbl_pr}: {d_prod.porcentaje * 100}%")
+                componentes_prod.append(
+                    {
+                        "regla_id": getattr(d_prod, "regla_id", ""),
+                        "descripcion": lbl_pr,
+                        "monto": str(q2(aporte_ln)),
+                        "porcentaje": str(d_prod.porcentaje),
+                        "base": str(q2(base_ln)),
+                        "alcance": "subtotal sin IVA (producto calificable)",
+                    }
+                )
+        sub_base_pr = sum(bases_idx.values(), Decimal("0"))
+        all_idxs_pr = list(bases_idx.keys())
         for regla_subtotal in reglas_producto_subtotal.values():
-            aporte_sub = _calcular_aporte_monetario(
-                regla_subtotal, precio_base, regla_subtotal.porcentaje
+            aporte_sub = q2(
+                _calcular_aporte_monetario(
+                    regla_subtotal, sub_base_pr, regla_subtotal.porcentaje
+                )
             )
-            producto_desc += aporte_sub
-            lbl_sub = (regla_subtotal.etiqueta or regla_subtotal.regla_id).strip()
-            detalles_prod.append(f"{lbl_sub}: {regla_subtotal.porcentaje * 100}%")
-            componentes_prod.append(
-                {
-                    "regla_id": regla_subtotal.regla_id,
-                    "descripcion": lbl_sub,
-                    "monto": str(q2(aporte_sub)),
-                    "porcentaje": str(regla_subtotal.porcentaje),
-                    "base": str(q2(precio_base)),
-                    "alcance": "subtotal de la orden",
-                }
-            )
+            if aporte_sub > Decimal("0"):
+                prod_acc += aporte_sub
+                reds_pr.append((all_idxs_pr, aporte_sub))
+                lbl_sub = (regla_subtotal.etiqueta or regla_subtotal.regla_id).strip()
+                detalles_prod.append(f"{lbl_sub}: {regla_subtotal.porcentaje * 100}%")
+                componentes_prod.append(
+                    {
+                        "regla_id": regla_subtotal.regla_id,
+                        "descripcion": lbl_sub,
+                        "monto": str(q2(aporte_sub)),
+                        "porcentaje": str(regla_subtotal.porcentaje),
+                        "base": str(q2(sub_base_pr)),
+                        "alcance": "subtotal de la orden",
+                    }
+                )
+        if prod_acc <= Decimal("0"):
+            return Decimal("0"), None, []
+        det_pr = DescuentoAplicado(
+            origen="producto",
+            descripcion="Dcto producto " + ", ".join(detalles_prod),
+            monto=q2(prod_acc),
+            regla_id=(
+                str(componentes_prod[0]["regla_id"]) if len(componentes_prod) == 1 else ""
+            ),
+            porcentaje=(
+                Decimal(str(componentes_prod[0]["porcentaje"]))
+                if len(componentes_prod) == 1
+                else None
+            ),
+            componentes=componentes_prod,
+        )
+        return q2(prod_acc), det_pr, reds_pr
 
-        if producto_desc > 0:
-            detalle_producto = DescuentoAplicado(
-                origen="producto",
-                descripcion="Dcto producto " + ", ".join(detalles_prod),
-                monto=q2(producto_desc),
-                regla_id=(
-                    str(componentes_prod[0]["regla_id"]) if len(componentes_prod) == 1 else ""
-                ),
-                porcentaje=(
-                    Decimal(str(componentes_prod[0]["porcentaje"]))
-                    if len(componentes_prod) == 1
-                    else None
-                ),
-                componentes=componentes_prod,
+    producto_desc, detalle_producto, reducciones_prod = _calcular_producto_con_bases(
+        bases_iniciales_orden
+    )
+
+    def _calcular_recompra_con_bases(
+        bases_idx: dict[int, Decimal],
+    ) -> tuple[Decimal, DescuentoAplicado | None, list[tuple[list[int], Decimal]]]:
+        if mejor_rec is None and not reglas_recompra_subtotal_sel:
+            return Decimal("0"), None, []
+        rec_monto = Decimal("0")
+        comps_rec: list[dict[str, Any]] = []
+        reds_rc: list[tuple[list[int], Decimal]] = []
+        sub_total_rc = sum(bases_idx.values(), Decimal("0"))
+        if mejor_rec is not None and getattr(mejor_rec, "aplica_a", "linea") != "subtotal":
+            idxs_rec = indices_por_regla_rec.get(mejor_rec.regla_id, [])
+            base_rec = sum((bases_idx[i] for i in idxs_rec), Decimal("0"))
+            aporte_rec = q2(
+                _calcular_aporte_monetario(mejor_rec, base_rec, mejor_rec.porcentaje)
+            )
+            if aporte_rec > Decimal("0"):
+                rec_monto += aporte_rec
+                reds_rc.append((idxs_rec, aporte_rec))
+                comps_rec.append(
+                    {
+                        "regla_id": mejor_rec.regla_id,
+                        "descripcion": (
+                            mejor_rec.etiqueta or "Recompra sobre subtotal calificable"
+                        ).strip(),
+                        "monto": str(q2(aporte_rec)),
+                        "porcentaje": str(mejor_rec.porcentaje),
+                        "base": str(q2(base_rec)),
+                        "alcance": "subtotal sin IVA (productos calificables)",
+                    }
+                )
+        all_idxs_rc = list(bases_idx.keys())
+        for regla_subtotal in reglas_recompra_subtotal_sel.values():
+            aporte_rs = q2(
+                _calcular_aporte_monetario(
+                    regla_subtotal, sub_total_rc, regla_subtotal.porcentaje
+                )
+            )
+            if aporte_rs > Decimal("0"):
+                rec_monto += aporte_rs
+                reds_rc.append((all_idxs_rc, aporte_rs))
+                comps_rec.append(
+                    {
+                        "regla_id": regla_subtotal.regla_id,
+                        "descripcion": (
+                            regla_subtotal.etiqueta or "Recompra sobre subtotal"
+                        ).strip(),
+                        "monto": str(q2(aporte_rs)),
+                        "porcentaje": str(regla_subtotal.porcentaje),
+                        "base": str(q2(sub_total_rc)),
+                        "alcance": "subtotal de la orden",
+                    }
+                )
+        if rec_monto <= Decimal("0"):
+            return Decimal("0"), None, []
+        etq_rec = (mejor_rec.etiqueta if mejor_rec is not None else "").strip()
+        det_rc = DescuentoAplicado(
+            origen="recurrencia",
+            descripcion=etq_rec or "Recompra recurrencia",
+            monto=q2(rec_monto),
+            componentes=comps_rec,
+            regla_id=(str(comps_rec[0]["regla_id"]) if len(comps_rec) == 1 else ""),
+            porcentaje=mejor_rec.porcentaje if mejor_rec is not None else None,
+        )
+        return q2(rec_monto), det_rc, reds_rc
+
+    # (f) Efecto cascada entre descuentos compatibles (post-exclusión mutua):
+    # Orden comercial: primera_compra -> volumen -> recurrencia -> producto -> contado.
+    modo_acum = (
+        str(getattr(inp.engine_config, "modo_acumulacion", "cascada") or "cascada")
+        .strip()
+        .lower()
+    )
+    rem_linea_casc: dict[int, Decimal] = dict(bases_iniciales_orden)
+    if modo_acum == "cascada" and rem_linea_casc:
+        sobrevivientes_pre = _aplicar_exclusiones(
+            {
+                "primera_compra": nc,
+                "volumen": volumen_desc,
+                "recurrencia": pct_recompra,
+                "producto": producto_desc,
+                "contado": contado_proy,
+            },
+            inp.exclusiones,
+        )
+
+        def _aplicar_reducciones(reds: list[tuple[list[int], Decimal]]) -> None:
+            for idxs_sel, desc_sel in reds:
+                sub_sel = sum((rem_linea_casc[i] for i in idxs_sel), Decimal("0"))
+                if sub_sel > Decimal("0") and desc_sel > Decimal("0"):
+                    factor_rem = max(Decimal("0"), sub_sel - desc_sel) / sub_sel
+                    for i in idxs_sel:
+                        rem_linea_casc[i] = rem_linea_casc[i] * factor_rem
+
+        hubo_etapa_previa = False
+        if sobrevivientes_pre["primera_compra"] > Decimal("0"):
+            _aplicar_reducciones([(list(rem_linea_casc.keys()), q2(nc))])
+            hubo_etapa_previa = True
+
+        if sobrevivientes_pre["volumen"] > Decimal("0"):
+            if hubo_etapa_previa:
+                volumen_desc, detalle_volumen, reducciones_vol = _calcular_volumen_con_bases(
+                    rem_linea_casc
+                )
+            _aplicar_reducciones(reducciones_vol)
+            hubo_etapa_previa = True
+
+        if sobrevivientes_pre["recurrencia"] > Decimal("0"):
+            if hubo_etapa_previa:
+                pct_recompra, detalle_recompra, reducciones_rec = _calcular_recompra_con_bases(
+                    rem_linea_casc
+                )
+            _aplicar_reducciones(reducciones_rec)
+            hubo_etapa_previa = True
+
+        if sobrevivientes_pre["producto"] > Decimal("0"):
+            if hubo_etapa_previa:
+                producto_desc, detalle_producto, reducciones_prod = _calcular_producto_con_bases(
+                    rem_linea_casc
+                )
+            _aplicar_reducciones(reducciones_prod)
+            hubo_etapa_previa = True
+
+        if contado_evaluable and hubo_etapa_previa and contado_proy > Decimal("0"):
+            contado_proy, regla_contado_dominante, moneda_contado = _evaluar_contado(
+                False, base_por_idx=rem_linea_casc
             )
 
     lista_usd_name = _lista_usd_activa(inp)
@@ -2422,13 +2637,47 @@ def _calcular_componentes(
                         else vincs
                     )
                     target = precio_target_usd or Decimal("0")
+                    if contado_para_brecha > Decimal("0") and target > Decimal("0"):
+                        try:
+                            comp_usd_dif = _calcular_componentes(
+                                inp, lista_usd_name, pura_bcv=False, ignorar_pago_previo=True
+                            )
+                            val_usd_dif = _aplicar_exclusiones(
+                                {
+                                    "primera_compra": comp_usd_dif.nc,
+                                    "recurrencia": comp_usd_dif.pct_recompra,
+                                    "contado": comp_usd_dif.contado_proy,
+                                    "volumen": comp_usd_dif.volumen,
+                                    "producto": comp_usd_dif.producto,
+                                },
+                                inp.exclusiones,
+                            )
+                            neto_usd_dif = max(
+                                Decimal("0"),
+                                comp_usd_dif.precio_base
+                                - sum(val_usd_dif.values(), Decimal("0")),
+                            )
+                            if neto_usd_dif > Decimal("0"):
+                                target = neto_usd_dif
+                        except KeyError:
+                            pass
                     if target <= 0:
                         cobertura = Decimal("1")
                     else:
                         ratio = valor_pagado_binance_usd(vincs_pagado) / factor_iva / target
                         cobertura = min(Decimal("1"), max(Decimal("0"), ratio))
                     techo = precio_base * diferencial_maximo
-                    otros_desc_pre = nc + pct_recompra + contado_para_brecha + volumen_desc
+                    val_pre_dif = _aplicar_exclusiones(
+                        {
+                            "primera_compra": nc,
+                            "recurrencia": pct_recompra,
+                            "contado": contado_para_brecha,
+                            "volumen": volumen_desc,
+                            "producto": producto_desc,
+                        },
+                        inp.exclusiones,
+                    )
+                    otros_desc_pre = sum(val_pre_dif.values(), Decimal("0"))
                     pagado_en_factura = valor_pagado_bcv_usd(vincs_pagado) / factor_iva
                     precio_real_orden = sum(
                         (
@@ -2491,9 +2740,15 @@ def _calcular_componentes(
         contado_evaluable
         and moneda_contado == "VES"
         and (diferencial_cambiario > 0 or diferencial_en_precio > 0)
-        and ("contado_ves", "bcv_completo") in _pares_exclusion(inp.exclusiones)
+        and (
+            ("contado_ves", "bcv_completo") in _pares_exclusion(inp.exclusiones)
+            or contado_proy == Decimal("0")
+        )
     ):
-        contado_proy, regla_contado_dominante, _ = _evaluar_contado(True)
+        contado_proy, regla_contado_dominante, _ = _evaluar_contado(
+            True,
+            base_por_idx=rem_linea_casc if modo_acum == "cascada" else None,
+        )
         diferencial_cambiario, diferencial_en_precio, detalle_diferencial = (
             _evaluar_diferencial(contado_proy)
         )
@@ -2555,11 +2810,25 @@ def conceptos_descuento_teorico(
     conceptos: list[dict[str, Any]] = []
     if comp.detalle_nc is not None and valores["primera_compra"] > 0:
         conceptos.append(
-            {"concepto": comp.detalle_nc.descripcion, "monto": comp.detalle_nc.monto}
+            {
+                "concepto": comp.detalle_nc.descripcion,
+                "monto": comp.detalle_nc.monto,
+                "origen": comp.detalle_nc.origen,
+                "regla_id": comp.detalle_nc.regla_id,
+                "porcentaje": comp.detalle_nc.porcentaje,
+                "componentes": comp.detalle_nc.componentes,
+            }
         )
     if comp.detalle_recompra is not None and valores["recurrencia"] > 0:
         conceptos.append(
-            {"concepto": comp.detalle_recompra.descripcion, "monto": comp.detalle_recompra.monto}
+            {
+                "concepto": comp.detalle_recompra.descripcion,
+                "monto": comp.detalle_recompra.monto,
+                "origen": comp.detalle_recompra.origen,
+                "regla_id": comp.detalle_recompra.regla_id,
+                "porcentaje": comp.detalle_recompra.porcentaje,
+                "componentes": comp.detalle_recompra.componentes,
+            }
         )
     if valores["contado"] > 0:
         etq_teorico_pp = (
@@ -2571,15 +2840,41 @@ def conceptos_descuento_teorico(
             {
                 "concepto": etq_teorico_pp or "Contado por marca/categoría",
                 "monto": q2(valores["contado"]),
+                "origen": "contado",
+                "regla_id": (
+                    getattr(comp.regla_contado_dominante, "regla_id", "") or ""
+                    if comp.regla_contado_dominante is not None
+                    else ""
+                ),
+                "porcentaje": (
+                    getattr(comp.regla_contado_dominante, "porcentaje", None)
+                    if comp.regla_contado_dominante is not None
+                    else None
+                ),
+                "componentes": None,
             }
         )
     if comp.detalle_volumen is not None and valores["volumen"] > 0:
         conceptos.append(
-            {"concepto": comp.detalle_volumen.descripcion, "monto": comp.detalle_volumen.monto}
+            {
+                "concepto": comp.detalle_volumen.descripcion,
+                "monto": comp.detalle_volumen.monto,
+                "origen": comp.detalle_volumen.origen,
+                "regla_id": comp.detalle_volumen.regla_id,
+                "porcentaje": comp.detalle_volumen.porcentaje,
+                "componentes": comp.detalle_volumen.componentes,
+            }
         )
     if comp.detalle_producto is not None and valores["producto"] > 0:
         conceptos.append(
-            {"concepto": comp.detalle_producto.descripcion, "monto": comp.detalle_producto.monto}
+            {
+                "concepto": comp.detalle_producto.descripcion,
+                "monto": comp.detalle_producto.monto,
+                "origen": comp.detalle_producto.origen,
+                "regla_id": comp.detalle_producto.regla_id,
+                "porcentaje": comp.detalle_producto.porcentaje,
+                "componentes": comp.detalle_producto.componentes,
+            }
         )
     return conceptos
 
@@ -2820,6 +3115,43 @@ def calcular_factura(inp: EngineInputs) -> BandejaFacturacion:
             else valor_pagado_bcv_usd(vincs)
         )
         liquidado_optimista = bool(vincs) and pagado_ruta >= objetivo_con_iva - _EPS
+        # Si la orden nació a precio VES (el más alto) y quedó pagado el 100% del neto
+        # de la ruta Binance/USD (con sus descuentos de ruta + IVA), aplica igualmente.
+        mon_regla_pp = (
+            getattr(comp.regla_contado_dominante, "monedas_aplicables", "*") or "*"
+        ).strip().upper()
+        if (
+            not liquidado_optimista
+            and bool(vincs)
+            and not _lista_es_usd(inp, lista)
+            and mon_regla_pp != "VES"
+        ):
+            try:
+                comp_usd_cierre = _calcular_componentes(
+                    inp, _lista_usd_activa(inp), pura_bcv=False, ignorar_pago_previo=True
+                )
+                val_usd_cierre = _aplicar_exclusiones(
+                    {
+                        "primera_compra": comp_usd_cierre.nc,
+                        "recurrencia": comp_usd_cierre.pct_recompra,
+                        "contado": comp_usd_cierre.contado_proy,
+                        "volumen": comp_usd_cierre.volumen,
+                        "producto": comp_usd_cierre.producto,
+                    },
+                    inp.exclusiones,
+                )
+                neto_usd_cierre = max(
+                    Decimal("0"),
+                    comp_usd_cierre.precio_base - sum(val_usd_cierre.values(), Decimal("0")),
+                )
+                objetivo_usd_con_iva = neto_usd_cierre * factor_iva_cierre
+                if (
+                    comp_usd_cierre.precio_base > Decimal("0")
+                    and valor_pagado_binance_usd(vincs) >= objetivo_usd_con_iva - _EPS
+                ):
+                    liquidado_optimista = True
+            except KeyError:
+                pass
     else:
         liquidado_optimista = valor_pagado >= neto_optimista - _EPS
 

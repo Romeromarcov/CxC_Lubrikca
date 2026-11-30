@@ -105,9 +105,9 @@ def test_apilamiento_sinoco_recompra_contado_6pct() -> None:
     orden = b.orden(primera=False, lista="USD")
     linea = b.linea(marca="Sinoco", categoria="*", precio="100", cantidad="1")
     metodo = b.metodo(moneda=Moneda.USD, es_contado=True)
-    # Abono USD que liquida el neto optimista (100 - 6 = 94) dentro de ventana.
+    # Abono USD que liquida el neto optimista en cascada (100 - 3 - 2.91 = 94.09) dentro de ventana.
     vinc = b.vinculacion(
-        monto_aplicado="94",
+        monto_aplicado="94.09",
         moneda_abono=Moneda.USD,
         tipo_tasa_abono=TipoTasa.N_A,
         hora=datetime(2026, 6, 5, 10, 0),
@@ -126,9 +126,9 @@ def test_apilamiento_sinoco_recompra_contado_6pct() -> None:
     )
     res = calcular_factura(inp)
     assert res.lista_aplicada == "USD"
-    # 3% recompra + 3% contado = 6%
-    assert res.total_descuentos == Decimal("6.00")
-    assert res.total_motor == Decimal("94.00")
+    # Efecto cascada: 3% recompra ($3.00) -> resto $97.00 -> 3% contado ($2.91) = $5.91
+    assert res.total_descuentos == Decimal("5.91")
+    assert res.total_motor == Decimal("94.09")
     origenes = {d.origen for d in res.descuentos_detalle}
     assert origenes == {"recurrencia", "contado"}
     assert res.candidata_a_cierre is True
@@ -144,7 +144,7 @@ def test_apilamiento_global_oil_sintetico_recompra_contado_11pct() -> None:
     )
     metodo = b.metodo(moneda=Moneda.USD, es_contado=True)
     vinc = b.vinculacion(
-        monto_aplicado="89",
+        monto_aplicado="89.24",
         moneda_abono=Moneda.USD,
         hora=datetime(2026, 6, 5, 10, 0),
     )
@@ -167,9 +167,9 @@ def test_apilamiento_global_oil_sintetico_recompra_contado_11pct() -> None:
         valid_usd=["USD"],
     )
     res = calcular_factura(inp)
-    # 3% + 8% = 11%
-    assert res.total_descuentos == Decimal("11.00")
-    assert res.total_motor == Decimal("89.00")
+    # Efecto cascada: 3% ($3.00) -> resto $97.00 -> 8% ($7.76) = $10.76
+    assert res.total_descuentos == Decimal("10.76")
+    assert res.total_motor == Decimal("89.24")
     origenes = {d.origen for d in res.descuentos_detalle}
     assert "recurrencia" in origenes
 
