@@ -14,12 +14,14 @@ import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import datetime
 from decimal import Decimal
 from typing import Any, Protocol
 
 from sqlalchemy import Engine, select
 
 from cxc.db.schema import catalogo
+from cxc.engine.listas import evaluar_vigencia_lista, regla_vigente_en
 from cxc.engine.rutas_pago import (
     RUTA_BCV,
     RUTA_BINANCE,
@@ -70,6 +72,9 @@ class ListaComercialActiva:
     nombre: str
     moneda: str = "VES"
     ruta_pago: str = ""
+    estado_vigencia: str = "vigente"
+    desde_local: str = ""
+    hasta_local: str = ""
 
     @property
     def ruta_efectiva(self) -> str:
@@ -86,6 +91,9 @@ class ListaComercialActiva:
             "moneda": self.moneda,
             "ruta_pago": ruta,
             "ruta_pago_label": etiqueta_ruta(ruta),
+            "estado_vigencia": self.estado_vigencia,
+            "desde_local": self.desde_local,
+            "hasta_local": self.hasta_local,
         }
 
 
@@ -425,6 +433,7 @@ def cargar_datos_precios_odoo(
     *,
     preferida_ves_id: str | None = None,
     pricelist_mapeo: Mapping[str, Any] | None = None,
+    ahora: datetime | None = None,
 ) -> DatosPreciosOdoo:
     """Resuelve las listas comerciales activas en Odoo (VES/BCV y USD/Binance) y sus precios."""
     pricelists = execute(
@@ -433,53 +442,7 @@ def cargar_datos_precios_odoo(
         [[["active", "=", True]]],
         {"fields": ["id", "name", "active"], "limit": 100},
     )
-    lista_defecto = elegir_lista_comercial_ves_activa(
-        pricelists or [], preferida_id=preferida_ves_id
-    )
     activas_ids = {int(p["id"]) for p in (pricelists or []) if p.get("id")}
-
-    # Asegura que la lista comercial VES activa por defecto tenga máxima prioridad para precio_ves
-    defecto_id = int(lista_defecto.lista_id) if lista_defecto.lista_id.isdigit() else None
-    ves_activas = [int(x) for x in ves_pricelist_ids if int(x) in activas_ids]
-    usd_activas = [int(x) for x in usd_pricelist_ids if int(x) in activas_ids]
-
-    listas_activas_out: list[ListaComercialActiva] = []
-    # También detecta par activo «Pago USD ...» si aún no estaba en valid_pricelists_usd
-    for p in sorted(pricelists or [], key=lambda x: int(x.get("id") or 0), reverse=True):
-        nom_raw = str(p.get("name") or "").strip()
-        nom = _sin_acentos(nom_raw)
-        pid_int = int(p["id"])
-        pid_str = str(pid_int)
-        if (
-            "pago" in nom
-            and "usd" in nom
-            and "industrial" not in nom
-            and pid_int not in usd_activas
-        ):
-            usd_activas.append(pid_int)
-        mon_l = (
-            "USD"
-            if (
-                pid_int in usd_activas
-                or inferir_ruta_por_nombre(nom_raw) == RUTA_BINANCE
-                or ("usd" in nom and "ves" not in nom)
-            )
-            else "VES"
-        )
-        ruta_l = ruta_de_lista(
-            pid_str,
-            pricelist_mapeo,
-            lista_nombre=nom_raw,
-            moneda_lista=mon_l,
-        )
-        listas_activas_out.append(
-            ListaComercialActiva(
-                lista_id=pid_str,
-                nombre=nom_raw or f"Lista #{pid_str}",
-                moneda=mon_l,
-                ruta_pago=ruta_l,
-            )
-        )
 
     prods = None
     for fields_try in (
@@ -528,45 +491,149 @@ def cargar_datos_precios_odoo(
 
     listas_consulta = list(
         dict.fromkeys(
-            [*(usd_activas or usd_pricelist_ids), *(ves_activas or ves_pricelist_ids)]
-            + ([defecto_id] if defecto_id is not None else [])
+            [int(x) for x in usd_pricelist_ids]
+            + [int(x) for x in ves_pricelist_ids]
             + sorted(activas_ids)
         )
     )
+    rules: list[dict[str, Any]] = []
+    if listas_consulta:
+        rules = (
+            execute(
+                "product.pricelist.item",
+                "search_read",
+                [
+                    [
+                        ["pricelist_id", "in", [int(x) for x in listas_consulta]],
+                        ["compute_price", "=", "fixed"],
+                    ]
+                ],
+                {
+                    "fields": [
+                        "pricelist_id",
+                        "product_tmpl_id",
+                        "fixed_price",
+                        "date_start",
+                        "date_end",
+                    ],
+                    "limit": 25000,
+                },
+            )
+            or []
+        )
+
+    reglas_por_pl: dict[int, list[dict[str, Any]]] = {}
+    for r in rules:
+        pl = r.get("pricelist_id")
+        pl_id = int(pl[0]) if isinstance(pl, list | tuple) and pl else int(pl or 0)
+        if pl_id:
+            reglas_por_pl.setdefault(pl_id, []).append(r)
+
+    vigencia_por_pl: dict[int, Any] = {}
+    pricelists_vigentes: list[dict[str, Any]] = []
+    for p in pricelists or []:
+        if not p.get("id"):
+            continue
+        pid_int = int(p["id"])
+        vig = evaluar_vigencia_lista(
+            active=bool(p.get("active", True)),
+            reglas=reglas_por_pl.get(pid_int),
+            ahora=ahora,
+        )
+        vigencia_por_pl[pid_int] = vig
+        if vig.vigente_ahora:
+            pricelists_vigentes.append(p)
+
+    # Si ninguna lista calza por ventana horaria, caer de forma segura a todas las activas.
+    pool_pricelists = pricelists_vigentes if pricelists_vigentes else list(pricelists or [])
+    pool_ids = {int(p["id"]) for p in pool_pricelists if p.get("id")}
+
+    lista_defecto = elegir_lista_comercial_ves_activa(
+        pool_pricelists, preferida_id=preferida_ves_id
+    )
+    if lista_defecto.lista_id.isdigit():
+        v_def = vigencia_por_pl.get(int(lista_defecto.lista_id))
+        if v_def is not None:
+            lista_defecto = ListaComercialActiva(
+                lista_id=lista_defecto.lista_id,
+                nombre=lista_defecto.nombre,
+                moneda=lista_defecto.moneda,
+                ruta_pago=lista_defecto.ruta_pago,
+                estado_vigencia=v_def.estado,
+                desde_local=v_def.desde_local or "",
+                hasta_local=v_def.hasta_local or "",
+            )
+
+    defecto_id = int(lista_defecto.lista_id) if lista_defecto.lista_id.isdigit() else None
+    ves_activas = [int(x) for x in ves_pricelist_ids if int(x) in pool_ids]
+    usd_activas = [int(x) for x in usd_pricelist_ids if int(x) in pool_ids]
+
+    listas_activas_out: list[ListaComercialActiva] = []
+    # También detecta par activo «Pago USD ...» si aún no estaba en valid_pricelists_usd
+    for p in sorted(pool_pricelists, key=lambda x: int(x.get("id") or 0), reverse=True):
+        nom_raw = str(p.get("name") or "").strip()
+        nom = _sin_acentos(nom_raw)
+        pid_int = int(p["id"])
+        pid_str = str(pid_int)
+        if (
+            "pago" in nom
+            and "usd" in nom
+            and "industrial" not in nom
+            and pid_int not in usd_activas
+        ):
+            usd_activas.append(pid_int)
+        mon_l = (
+            "USD"
+            if (
+                pid_int in usd_activas
+                or inferir_ruta_por_nombre(nom_raw) == RUTA_BINANCE
+                or ("usd" in nom and "ves" not in nom)
+            )
+            else "VES"
+        )
+        ruta_l = ruta_de_lista(
+            pid_str,
+            pricelist_mapeo,
+            lista_nombre=nom_raw,
+            moneda_lista=mon_l,
+        )
+        v_pl = vigencia_por_pl.get(pid_int)
+        listas_activas_out.append(
+            ListaComercialActiva(
+                lista_id=pid_str,
+                nombre=nom_raw or f"Lista #{pid_str}",
+                moneda=mon_l,
+                ruta_pago=ruta_l,
+                estado_vigencia=v_pl.estado if v_pl else "vigente",
+                desde_local=(v_pl.desde_local or "") if v_pl else "",
+                hasta_local=(v_pl.hasta_local or "") if v_pl else "",
+            )
+        )
+
     prices_usd: dict[int, Decimal] = {}
     prices_ves: dict[int, Decimal] = {}
     prices_ves_defecto: dict[int, Decimal] = {}
     prices_by_pl: dict[int, dict[int, Decimal]] = {}
 
-    if listas_consulta:
-        rules = execute(
-            "product.pricelist.item",
-            "search_read",
-            [
-                [
-                    ["pricelist_id", "in", [int(x) for x in listas_consulta]],
-                    ["compute_price", "=", "fixed"],
-                ]
-            ],
-            {"fields": ["pricelist_id", "product_tmpl_id", "fixed_price"], "limit": 25000},
-        )
-        usd_set = {int(x) for x in (usd_activas or usd_pricelist_ids)}
-        ves_set = {int(x) for x in (ves_activas or ves_pricelist_ids)}
-        for r in rules or []:
-            pl = r.get("pricelist_id")
-            pl_id = int(pl[0]) if isinstance(pl, list | tuple) and pl else int(pl or 0)
-            pt = r.get("product_tmpl_id")
-            pt_id = int(pt[0]) if isinstance(pt, list | tuple) and pt else None
-            if pt_id is None:
-                continue
-            val = Decimal(str(r.get("fixed_price") or "0"))
-            prices_by_pl.setdefault(pl_id, {})[pt_id] = val
-            if defecto_id is not None and pl_id == defecto_id:
-                prices_ves_defecto[pt_id] = val
-            if pl_id in ves_set and pt_id not in prices_ves:
-                prices_ves[pt_id] = val
-            if pl_id in usd_set:
-                prices_usd[pt_id] = val
+    usd_set = {int(x) for x in (usd_activas or usd_pricelist_ids)}
+    ves_set = {int(x) for x in (ves_activas or ves_pricelist_ids)}
+    for r in rules:
+        if not regla_vigente_en(r, ahora):
+            continue
+        pl = r.get("pricelist_id")
+        pl_id = int(pl[0]) if isinstance(pl, list | tuple) and pl else int(pl or 0)
+        pt = r.get("product_tmpl_id")
+        pt_id = int(pt[0]) if isinstance(pt, list | tuple) and pt else None
+        if pt_id is None:
+            continue
+        val = Decimal(str(r.get("fixed_price") or "0"))
+        prices_by_pl.setdefault(pl_id, {})[pt_id] = val
+        if defecto_id is not None and pl_id == defecto_id:
+            prices_ves_defecto[pt_id] = val
+        if pl_id in ves_set and pt_id not in prices_ves:
+            prices_ves[pt_id] = val
+        if pl_id in usd_set:
+            prices_usd[pt_id] = val
 
     salida: dict[str, tuple[Decimal, Decimal]] = {}
     precios_por_lista_out: dict[str, dict[str, Decimal]] = {}

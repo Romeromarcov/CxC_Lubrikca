@@ -100,3 +100,131 @@ def test_un_error_de_odoo_no_tumba_el_ciclo(monkeypatch) -> None:
         raise RuntimeError("Odoo caído")
 
     assert sincronizar_vigencia_listas(_Repo(_MAPEO), revienta) == 0
+
+
+def test_evaluar_vigencia_noviembre_vs_diciembre_caracas() -> None:
+    from datetime import UTC, datetime
+
+    from cxc.engine.listas import evaluar_vigencia_lista
+
+    reglas_nov = [
+        {"date_start": "2026-11-10 04:00:00", "date_end": "2026-12-01 03:59:00"},
+    ]
+    reglas_dic = [
+        {"date_start": "2026-12-01 04:00:00", "date_end": False},
+    ]
+
+    # 30-nov-2026 23:59 VET == 01-dic-2026 03:59 UTC -> Nov vigente, Dic programada
+    ahora_30_nov = datetime(2026, 12, 1, 3, 59, 0, tzinfo=UTC)
+    v_nov_antes = evaluar_vigencia_lista(active=True, reglas=reglas_nov, ahora=ahora_30_nov)
+    v_dic_antes = evaluar_vigencia_lista(active=True, reglas=reglas_dic, ahora=ahora_30_nov)
+    assert v_nov_antes.estado == "vigente"
+    assert v_nov_antes.vigente_ahora is True
+    assert v_nov_antes.hasta_local == "2026-11-30 23:59"
+    assert v_dic_antes.estado == "futura"
+    assert v_dic_antes.vigente_ahora is False
+    assert v_dic_antes.desde_local == "2026-12-01 00:00"
+
+    # 01-dic-2026 00:00 VET == 01-dic-2026 04:00 UTC -> Nov vencida, Dic vigente
+    ahora_01_dic = datetime(2026, 12, 1, 4, 0, 0, tzinfo=UTC)
+    v_nov_desp = evaluar_vigencia_lista(active=True, reglas=reglas_nov, ahora=ahora_01_dic)
+    v_dic_desp = evaluar_vigencia_lista(active=True, reglas=reglas_dic, ahora=ahora_01_dic)
+    assert v_nov_desp.estado == "vencida"
+    assert v_nov_desp.vigente_ahora is False
+    assert v_dic_desp.estado == "vigente"
+    assert v_dic_desp.vigente_ahora is True
+
+
+def test_autodiscovery_nuevas_listas_pares_y_transicion_vigente(monkeypatch) -> None:
+    import json
+    from datetime import UTC, datetime
+
+    import cxc.web.app as app
+
+    guardado: dict[str, object] = {}
+    repo = _Repo({})
+    # Simula un par manual existente que no debe ser sobrescrito
+    repo.set_config("pricelist_pares", json.dumps({"10": "11"}))
+
+    monkeypatch.setattr(app, "get_pricelist_mapeo", lambda r=None: dict(guardado.get("mapeo", {})))
+    monkeypatch.setattr(app, "set_pricelist_mapeo", lambda m, r=None: guardado.update({"mapeo": m}))
+
+    def fake_execute(model, method, args, kwargs=None):
+        if model == "product.pricelist":
+            return [
+                {
+                    "id": 10,
+                    "active": False,
+                    "name": "Pago VES Sept 2026",
+                    "currency_id": [1, "USD"],
+                },
+                {"id": 20, "active": True, "name": "Pago USD Nov 2026", "currency_id": [1, "USD"]},
+                {"id": 21, "active": True, "name": "Pago VES Nov 2026", "currency_id": [1, "USD"]},
+                {
+                    "id": 28,
+                    "active": True,
+                    "name": "Industrial 4% USD Nov 2026",
+                    "currency_id": [1, "USD"],
+                },
+                {
+                    "id": 29,
+                    "active": True,
+                    "name": "Industrial 4% VES Nov 2026",
+                    "currency_id": [1, "USD"],
+                },
+                {"id": 30, "active": True, "name": "Pago VES Dic 2026", "currency_id": [1, "USD"]},
+                {"id": 31, "active": True, "name": "Pago USD Dic 2026", "currency_id": [1, "USD"]},
+            ]
+        if model == "product.pricelist.item":
+            items = []
+            for pid in (20, 21, 28, 29):
+                items.append(
+                    {
+                        "pricelist_id": [pid, ""],
+                        "date_start": "2026-11-10 04:00:00",
+                        "date_end": "2026-12-01 03:59:00",
+                    }
+                )
+            for pid in (30, 31):
+                items.append(
+                    {
+                        "pricelist_id": [pid, ""],
+                        "date_start": "2026-12-01 04:00:00",
+                        "date_end": False,
+                    }
+                )
+            return items
+        return []
+
+    ahora_nov = datetime(2026, 11, 30, 18, 0, 0, tzinfo=UTC)
+    cambios = sincronizar_vigencia_listas(repo, fake_execute, ahora=ahora_nov)
+    assert cambios == 6  # las 6 activas nuevas (la 10 archivada no se agrega)
+
+    m = guardado["mapeo"]
+    assert isinstance(m, dict)
+    assert m["21"]["vigente"] is True
+    assert m["21"]["estado_vigencia"] == "vigente"
+    assert m["21"]["moneda"] == "ves"
+    assert m["21"]["ruta"] == "bcv"
+    assert m["29"]["categoria"] == "industrial"
+    assert m["30"]["vigente"] is False
+    assert m["30"]["estado_vigencia"] == "futura"
+
+    pares = json.loads(repo.get_config("pricelist_pares"))
+    assert pares["10"] == "11"  # par manual intacto
+    assert pares["21"] == "20"
+    assert pares["29"] == "28"
+    assert pares["30"] == "31"
+    assert "20" in repo.get_config("valid_pricelists_usd")
+    assert "21" in repo.get_config("valid_pricelists_ves")
+
+    # Transición horaria automática sin volver a llamar Odoo
+    vig_nov = app.get_pricelist_vigente_por_grupo(repo, ahora=ahora_nov)
+    assert vig_nov["comercial_ves"] == "21"
+    assert vig_nov["comercial_usd"] == "20"
+    assert vig_nov["industrial_ves"] == "29"
+
+    ahora_dic = datetime(2026, 12, 1, 4, 5, 0, tzinfo=UTC)
+    vig_dic = app.get_pricelist_vigente_por_grupo(repo, ahora=ahora_dic)
+    assert vig_dic["comercial_ves"] == "30"
+    assert vig_dic["comercial_usd"] == "31"

@@ -2436,15 +2436,54 @@
         <div id="tab-inventario" class="tab-panel">
             <div class="inventario-stack" style="display:flex; flex-direction:column; gap:1.5rem;">
                 <section class="card" style="padding:1.5rem;">
-                    <h2 style="margin:0 0 0.25rem 0;">📦 Listas de Precio por Categoría</h2>
-                    <p style="color:#475569; margin:0 0 1rem 0;">Comparativo de precios (con IVA incluido) entre la lista USD y la lista VES vigentes de cada categoría, según el mapeo configurado en Configuración → Listas de Precio.</p>
-
-                    <div class="subtab-nav" role="tablist">
-                        <button type="button" class="subtab-btn active" data-inv-subtab="industrial" onclick="switchInventarioSubtab('industrial')">Industrial</button>
-                        <button type="button" class="subtab-btn" data-inv-subtab="comercial" onclick="switchInventarioSubtab('comercial')">Comercial</button>
+                    <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:0.75rem; margin-bottom:0.75rem;">
+                        <div>
+                            <h2 style="margin:0 0 0.25rem 0;">📦 Listas de Precio Activas en Odoo</h2>
+                            <p style="color:#475569; margin:0;">Sincronización automática desde Odoo con validación de vigencia en hora Venezuela (UTC-4) y comparativos por categoría.</p>
+                        </div>
+                        <button type="button" class="btn-secondary" onclick="loadInventario(true)">↻ Sincronizar Listas Odoo</button>
                     </div>
 
-                    <div class="subtab-panel active" data-inv-subtab-panel="industrial" style="margin-top:1rem;">
+                    <div class="subtab-nav" role="tablist">
+                        <button type="button" class="subtab-btn active" data-inv-subtab="activas" onclick="switchInventarioSubtab('activas')">📋 Listas Activas Odoo</button>
+                        <button type="button" class="subtab-btn" data-inv-subtab="industrial" onclick="switchInventarioSubtab('industrial')">Comparativo Industrial</button>
+                        <button type="button" class="subtab-btn" data-inv-subtab="comercial" onclick="switchInventarioSubtab('comercial')">Comparativo Comercial</button>
+                    </div>
+
+                    <div class="subtab-panel active" data-inv-subtab-panel="activas" style="margin-top:1rem;">
+                        <div id="inventario-listas-resumen" style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-bottom:0.75rem;"></div>
+                        <div style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center; margin-bottom:0.75rem;">
+                            <select id="inventario-lista-filtro-estado" class="filter-select" aria-label="Filtrar listas">
+                                <option value="vigentes">🟢 Vigentes hoy</option>
+                                <option value="todas">📋 Todas las activas</option>
+                                <option value="bcv">VES · Ruta BCV</option>
+                                <option value="binance">USD · Ruta Binance</option>
+                            </select>
+                            <select id="inventario-lista-activa-select" class="filter-select" aria-label="Seleccionar lista de precios" style="min-width:260px; flex:1; max-width:480px;">
+                                <option value="">Cargando listas activas...</option>
+                            </select>
+                            <input type="text" id="inventario-lista-activa-search" placeholder="🔍 Filtrar producto o código..." style="padding:0.5rem 0.75rem; border:1px solid #cbd5e1; border-radius:8px; min-width:210px;">
+                        </div>
+                        <p id="inventario-lista-activa-banner" style="color:#475569; font-size:0.85rem; margin:0 0 0.5rem 0;">Cargando listas activas de Odoo...</p>
+                        <div class="table-wrapper" style="max-height:500px; overflow-y:auto;">
+                            <table class="cxc-table">
+                                <thead>
+                                    <tr>
+                                        <th>Código</th>
+                                        <th>Producto</th>
+                                        <th>Stock Libre</th>
+                                        <th>Precio Base</th>
+                                        <th>Precio c/ IVA</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="inventario-lista-activa-body">
+                                    <tr><td colspan="5" class="table-empty">Cargando listas de Odoo...</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div class="subtab-panel" data-inv-subtab-panel="industrial" style="display:none; margin-top:1rem;">
                         <p id="inventario-comparativo-industrial-header" style="color:#64748b; font-size:0.85rem; margin:0 0 0.5rem 0;">Cargando...</p>
                         <div class="table-wrapper" style="max-height:500px; overflow-y:auto;">
                             <table class="cxc-table">

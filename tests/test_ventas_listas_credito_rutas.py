@@ -917,6 +917,53 @@ def test_cargar_datos_precios_odoo_multilista_y_precio_para_lista() -> None:
     assert ITEMS_MULTI[0].precio_para_lista("21", "VES") == Decimal("24.00")
 
 
+def test_cargar_datos_precios_odoo_respeta_vigencia_horaria_caracas() -> None:
+    from datetime import UTC, datetime
+
+    def _execute(modelo: str, _metodo: str, _args: list[Any], _kwargs: Any = None) -> list[Any]:
+        if modelo == "product.pricelist":
+            return [
+                {"id": 30, "name": "Pago VES Dic 2026", "active": True},
+                {"id": 21, "name": "Pago VES Nov 2026", "active": True},
+            ]
+        if modelo == "product.pricelist.item":
+            return [
+                {
+                    "pricelist_id": [21, "Pago VES Nov 2026"],
+                    "product_tmpl_id": [500, "P1"],
+                    "fixed_price": 24.0,
+                    "date_start": "2026-11-10 04:00:00",
+                    "date_end": "2026-12-01 03:59:00",
+                },
+                {
+                    "pricelist_id": [30, "Pago VES Dic 2026"],
+                    "product_tmpl_id": [500, "P1"],
+                    "fixed_price": 27.0,
+                    "date_start": "2026-12-01 04:00:00",
+                    "date_end": False,
+                },
+            ]
+        if modelo == "product.product":
+            return [{"id": 1033, "product_tmpl_id": [500, "P1"]}]
+        return []
+
+    # 30-nov-2026 23:59 VET -> solo Nov 2026 vigente
+    d_nov = cargar_datos_precios_odoo(
+        _execute, [], [21, 30], ahora=datetime(2026, 12, 1, 3, 59, 0, tzinfo=UTC)
+    )
+    assert [la.lista_id for la in d_nov.listas_activas] == ["21"]
+    assert d_nov.lista_defecto.lista_id == "21"
+    assert d_nov.precios["1033"][1] == Decimal("24.0")
+
+    # 01-dic-2026 00:00 VET -> Dic 2026 entra en vigencia y Nov caduca
+    d_dic = cargar_datos_precios_odoo(
+        _execute, [], [21, 30], ahora=datetime(2026, 12, 1, 4, 0, 0, tzinfo=UTC)
+    )
+    assert [la.lista_id for la in d_dic.listas_activas] == ["30"]
+    assert d_dic.lista_defecto.lista_id == "30"
+    assert d_dic.precios["1033"][1] == Decimal("27.0")
+
+
 def test_evaluador_credito_por_volumen_conflicto_pronto_pago_y_especiales() -> None:
     repo = InMemoryRepository()
     repo.set_config(

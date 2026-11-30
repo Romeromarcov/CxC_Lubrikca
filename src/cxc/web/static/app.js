@@ -4806,7 +4806,113 @@ document.addEventListener("DOMContentLoaded", () => {
         `).join('');
     }
 
-    const _inventarioComparativoCargado = { industrial: false, comercial: false };
+    const _inventarioComparativoCargado = { activas: false, industrial: false, comercial: false };
+    let _inventarioListasMeta = [];
+    let _inventarioListaActivaData = null;
+
+    function _iconoVigenciaLista(estado) {
+        if (estado === "vigente") return "🟢";
+        if (estado === "futura") return "🕒";
+        if (estado === "vencida") return "🔴";
+        return "⚪";
+    }
+
+    function _filtrarListasActivasSelector() {
+        const selectEl = document.getElementById("inventario-lista-activa-select");
+        if (!selectEl) return;
+        const filtro = (document.getElementById("inventario-lista-filtro-estado") || {}).value || "vigentes";
+        const filtradas = _inventarioListasMeta.filter((l) => {
+            if (filtro === "vigentes") return Boolean(l.vigente_ahora);
+            if (filtro === "bcv") return l.ruta_pago === "bcv";
+            if (filtro === "binance") return l.ruta_pago === "binance";
+            return true;
+        });
+        const actualId = _inventarioListaActivaData?.lista_seleccionada?.lista_id
+            ? String(_inventarioListaActivaData.lista_seleccionada.lista_id)
+            : "";
+        if (filtradas.length === 0) {
+            selectEl.innerHTML = '<option value="">Sin listas en este filtro</option>';
+            return;
+        }
+        selectEl.innerHTML = filtradas.map((l) => {
+            const ico = _iconoVigenciaLista(l.estado);
+            const selected = String(l.lista_id) === actualId ? " selected" : "";
+            return `<option value="${l.lista_id}"${selected}>${ico} #${l.lista_id} · ${_capEsc(l.nombre)} (${_capEsc(l.etiqueta)})</option>`;
+        }).join('');
+        if (!filtradas.some((l) => String(l.lista_id) === actualId)) {
+            _loadInventarioListasActivas(Number(filtradas[0].lista_id), _inventarioRefreshStock);
+        }
+    }
+
+    function _renderInventarioListaActivaTabla() {
+        const body = document.getElementById("inventario-lista-activa-body");
+        if (!body || !_inventarioListaActivaData) return;
+        const f = ((document.getElementById("inventario-lista-activa-search") || {}).value || "").trim().toLowerCase();
+        const fmt = (v) => v == null ? '—' : new Intl.NumberFormat('es-US', { style: 'currency', currency: 'USD' }).format(v);
+        const filas = (_inventarioListaActivaData.items || []).filter((it) =>
+            !f || (it.codigo || "").toLowerCase().includes(f) || (it.nombre || "").toLowerCase().includes(f)
+        );
+        if (filas.length === 0) {
+            body.innerHTML = '<tr><td colspan="5" class="table-empty">Sin productos con regla fija para esta lista.</td></tr>';
+            return;
+        }
+        body.innerHTML = filas.map(it => `
+            <tr>
+                <td><strong>${_capEsc(it.codigo || 'N/A')}</strong></td>
+                <td>${_capEsc(it.nombre)}</td>
+                <td>${_badgeStockLibreInv(it.stock_disponible, it.estado_stock)}</td>
+                <td>${fmt(it.precio_sin_iva)}</td>
+                <td><strong>${fmt(it.precio_con_iva)}</strong></td>
+            </tr>
+        `).join('');
+    }
+
+    async function _loadInventarioListasActivas(listaId = null, refresh = false) {
+        const resumenEl = document.getElementById("inventario-listas-resumen");
+        const bannerEl = document.getElementById("inventario-lista-activa-banner");
+        const bodyEl = document.getElementById("inventario-lista-activa-body");
+        if (!bodyEl) return;
+        try {
+            const params = new URLSearchParams();
+            if (listaId != null && listaId !== "") params.set("lista_id", String(listaId));
+            if (refresh) params.set("refresh", "true");
+            const qs = params.toString() ? `?${params.toString()}` : "";
+            const res = await fetch(`/api/inventario/listas-activas${qs}`);
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.detail || "Error al cargar listas activas");
+
+            _inventarioComparativoCargado.activas = true;
+            _inventarioListasMeta = data.listas || [];
+            _inventarioListaActivaData = data;
+
+            if (resumenEl && data.resumen) {
+                const r = data.resumen;
+                resumenEl.innerHTML = `
+                    <span style="background:#dcfce7; color:#166534; padding:3px 10px; border-radius:99px; font-size:0.78rem; font-weight:700;">🟢 ${r.vigentes} Vigentes ahora</span>
+                    <span style="background:#fef3c7; color:#92400e; padding:3px 10px; border-radius:99px; font-size:0.78rem; font-weight:700;">🕒 ${r.futuras} Programadas</span>
+                    ${r.vencidas > 0 ? `<span style="background:#fee2e2; color:#991b1b; padding:3px 10px; border-radius:99px; font-size:0.78rem; font-weight:700;">🔴 ${r.vencidas} Vencidas</span>` : ''}
+                    <span style="background:#f1f5f9; color:#334155; padding:3px 10px; border-radius:99px; font-size:0.78rem; font-weight:600;">Total activas Odoo: ${r.total_activas_odoo} · Hora VE: ${_capEsc(data.ahora_caracas || '')}</span>
+                `;
+            }
+
+            if (bannerEl) {
+                const sel = data.lista_seleccionada;
+                if (sel) {
+                    const ico = _iconoVigenciaLista(sel.estado);
+                    bannerEl.innerHTML = `${ico} <strong>#${sel.lista_id} · ${_capEsc(sel.nombre)}</strong> — ${_capEsc(sel.ruta_pago_label)} · <span>${_capEsc(sel.etiqueta)}</span> · IVA ${(data.iva_rate * 100).toFixed(0)}% incluido`;
+                } else {
+                    bannerEl.textContent = "No se encontraron listas de precio activas en Odoo.";
+                }
+            }
+
+            _filtrarListasActivasSelector();
+            _renderInventarioListaActivaTabla();
+        } catch (err) {
+            console.error("Error cargando listas activas Odoo:", err);
+            if (bannerEl) bannerEl.textContent = "Error cargando listas activas desde Odoo.";
+            bodyEl.innerHTML = '<tr><td colspan="5" class="table-empty" style="color:#dc2626;">Error de red al cargar las listas de Odoo.</td></tr>';
+        }
+    }
 
     window.switchInventarioSubtab = function(name) {
         document.querySelectorAll(".subtab-btn[data-inv-subtab]").forEach(btn => {
@@ -4816,7 +4922,11 @@ document.addEventListener("DOMContentLoaded", () => {
             panel.style.display = (panel.dataset.invSubtabPanel === name) ? "block" : "none";
         });
         if (!_inventarioComparativoCargado[name]) {
-            _loadInventarioComparativo(name, _inventarioRefreshStock);
+            if (name === "activas") {
+                _loadInventarioListasActivas(null, _inventarioRefreshStock);
+            } else {
+                _loadInventarioComparativo(name, _inventarioRefreshStock);
+            }
         }
     };
 
@@ -4833,8 +4943,12 @@ document.addEventListener("DOMContentLoaded", () => {
 
             _inventarioComparativoCargado[categoria] = true;
             if (header) {
-                const usdTxt = data.usd_lista_id ? `Lista #${data.usd_lista_id} (USD)` : 'sin lista USD vigente asignada';
-                const vesTxt = data.ves_lista_id ? `Lista #${data.ves_lista_id} (VES)` : 'sin lista VES vigente asignada';
+                const usdNom = data.usd_lista_nombre ? ` · ${data.usd_lista_nombre}` : '';
+                const vesNom = data.ves_lista_nombre ? ` · ${data.ves_lista_nombre}` : '';
+                const usdVig = data.usd_vigencia?.etiqueta ? ` (${data.usd_vigencia.etiqueta})` : '';
+                const vesVig = data.ves_vigencia?.etiqueta ? ` (${data.ves_vigencia.etiqueta})` : '';
+                const usdTxt = data.usd_lista_id ? `Lista #${data.usd_lista_id}${usdNom} USD${usdVig}` : 'sin lista USD vigente asignada';
+                const vesTxt = data.ves_lista_id ? `Lista #${data.ves_lista_id}${vesNom} VES${vesVig}` : 'sin lista VES vigente asignada';
                 header.textContent = `Comparando: ${usdTxt} vs. ${vesTxt} -- precios con IVA (${(data.iva_rate * 100).toFixed(0)}%) incluido.`;
             }
             if (data.items.length === 0) {
@@ -4859,13 +4973,22 @@ document.addEventListener("DOMContentLoaded", () => {
 
     window.loadInventario = async function(refreshStock = false) {
         const catalogoBody = document.getElementById("inventario-catalogo-table-body");
-        if (!catalogoBody && !document.getElementById("inventario-comparativo-industrial-body")) return;
+        if (
+            !catalogoBody
+            && !document.getElementById("inventario-comparativo-industrial-body")
+            && !document.getElementById("inventario-lista-activa-body")
+        ) return;
 
         _inventarioRefreshStock = Boolean(refreshStock);
+        _inventarioComparativoCargado.activas = false;
         _inventarioComparativoCargado.industrial = false;
         _inventarioComparativoCargado.comercial = false;
-        const activeSubtab = document.querySelector(".subtab-btn[data-inv-subtab].active")?.dataset.invSubtab || "industrial";
-        _loadInventarioComparativo(activeSubtab, _inventarioRefreshStock);
+        const activeSubtab = document.querySelector(".subtab-btn[data-inv-subtab].active")?.dataset.invSubtab || "activas";
+        if (activeSubtab === "activas") {
+            _loadInventarioListasActivas(null, _inventarioRefreshStock);
+        } else {
+            _loadInventarioComparativo(activeSubtab, _inventarioRefreshStock);
+        }
 
         if (catalogoBody) {
             try {
@@ -4878,6 +5001,22 @@ document.addEventListener("DOMContentLoaded", () => {
             }
         }
     };
+
+    const _invListaFiltroEl = document.getElementById("inventario-lista-filtro-estado");
+    if (_invListaFiltroEl) {
+        _invListaFiltroEl.addEventListener("change", _filtrarListasActivasSelector);
+    }
+    const _invListaSelectEl = document.getElementById("inventario-lista-activa-select");
+    if (_invListaSelectEl) {
+        _invListaSelectEl.addEventListener("change", () => {
+            const val = _invListaSelectEl.value;
+            if (val) _loadInventarioListasActivas(Number(val), _inventarioRefreshStock);
+        });
+    }
+    const _invListaSearchEl = document.getElementById("inventario-lista-activa-search");
+    if (_invListaSearchEl) {
+        _invListaSearchEl.addEventListener("input", _renderInventarioListaActivaTabla);
+    }
 
     const _inventarioSearchEl = document.getElementById("inventario-catalogo-search");
     if (_inventarioSearchEl) {
