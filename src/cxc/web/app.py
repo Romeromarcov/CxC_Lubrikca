@@ -9,7 +9,9 @@ import re
 import sys
 import time
 import traceback
+import unicodedata
 import uuid
+from collections.abc import Mapping
 from dataclasses import replace as dataclasses_replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -107,10 +109,13 @@ from cxc.engine.historical_pricing import es_orden_historica
 from cxc.engine.identidad_de_reglas import aviso_de_ambiguedad, elegir_tabla_de_regla
 from cxc.engine.kpis_de_saldos import diferencia_de_kpis, kpis_de_filas
 from cxc.engine.listas import (
+    TZ_CARACAS,
     diagnostico_de_eleccion,
     diagnostico_de_huecos,
+    evaluar_vigencia_lista,
     mapa_de_listas_primarias,
     primera_activa,
+    regla_vigente_en,
     reglas_duplicadas,
     vigencia_efectiva,
 )
@@ -3338,6 +3343,17 @@ async def run_sync_in_background():
                     # 502 "Application failed to respond" en el servidor.
                     await asyncio.to_thread(recalculate_all_orders)
                 await asyncio.to_thread(_correr_auditoria_sobre_descuento_diaria, repo)
+                try:
+                    n_vig_daemon = await asyncio.to_thread(
+                        sincronizar_vigencia_listas, repo, _connect(config.odoo)
+                    )
+                    if n_vig_daemon:
+                        print(
+                            "FastAPI Daemon: Sincronizadas "
+                            f"{n_vig_daemon} lista(s) de precios desde Odoo."
+                        )
+                except Exception as e_vig_d:
+                    logger.warning("Sync vigencia listas (primera corrida): %s", e_vig_d)
                 _last_daily_recalc_date = date.today()
                 _first_run = False
             else:
@@ -3391,6 +3407,17 @@ async def run_sync_in_background():
                     await asyncio.to_thread(_correr_auditoria_sobre_descuento_diaria, repo)
                     _last_daily_recalc_date = date.today()
                 print(f"FastAPI Daemon: Sync completado. {result.total} filas actualizadas.")
+                try:
+                    n_vig_inc = await asyncio.to_thread(
+                        sincronizar_vigencia_listas, repo, _connect(config.odoo)
+                    )
+                    if n_vig_inc:
+                        print(
+                            "FastAPI Daemon: Sincronizadas "
+                            f"{n_vig_inc} lista(s) de precios desde Odoo."
+                        )
+                except Exception as e_vig_inc:
+                    logger.warning("Sync vigencia listas (daemon): %s", e_vig_inc)
         except Exception as e:
             print(f"Error en daemon de sincronización: {e}", file=sys.stderr)
             traceback.print_exc(file=sys.stderr)
@@ -7736,24 +7763,155 @@ def set_pricelist_mapeo(mapeo: dict[str, dict[str, Any]], repo=None) -> None:
         logger.warning("No se pudo guardar el mapeo unificado de listas: %s", e)
 
 
-def sincronizar_vigencia_listas(repo: Any, execute: Any) -> int:
-    """La vigencia de cada lista de precios la manda Odoo, no un tilde local.
+def _normalizar_ruta_local(valor: Any) -> str:
+    txt = str(valor or "").strip().lower()
+    if txt in ("bcv", "ves", "ruta_bcv", "ruta bcv", "bs"):
+        return "bcv"
+    if txt in ("binance", "usd", "ruta_binance", "ruta binance"):
+        return "binance"
+    return ""
 
-    Decision del usuario (septiembre 2026): "la vigencia esta en Odoo". El
-    campo ``vigente`` del mapeo unificado era una marca manual que se
-    ponia una vez y quedaba a la deriva -- cuando en septiembre Odoo
-    archivo las listas viejas (3, 4, 5, 7, 8, 9) y estreno las nuevas
-    (10 a 19), el mapeo siguio declarando vigentes a la 5, la 8 y la 9.
 
-    Se espeja ``product.pricelist.active`` en cada ciclo, igual que
-    ``sincronizar_metodos_pago`` hace con los diarios. Devuelve cuantas
-    listas cambiaron de vigencia.
+def _etiqueta_ruta_local(ruta: str) -> str:
+    return "Ruta Binance (USD)" if _normalizar_ruta_local(ruta) == "binance" else "Ruta BCV (VES)"
 
-    Solo alimenta la tabla comparativa de Inventario (via
-    ``get_pricelist_vigente_por_grupo``). El motor de descuentos NO usa
-    este campo: resuelve precios contra las listas configuradas como
-    VES/USD sin mirar vigencia -- ver ``get_valid_pricelists_usd_and_ves``.
-    """
+
+def _inferir_metadata_lista_odoo(
+    nombre: str, moneda_odoo: str = ""
+) -> tuple[str, str, str]:
+    """Infiere ``(moneda, categoria, ruta)`` de una lista de precios de Odoo."""
+    nom_up = (nombre or "").upper()
+    has_ves = "VES" in nom_up
+    has_usd = "USD" in nom_up
+    if has_ves and not has_usd:
+        ruta = "bcv"
+    elif has_usd and not has_ves:
+        ruta = "binance"
+    else:
+        mon_l = (moneda_odoo or "").strip().lower()
+        ruta = "bcv" if mon_l == "ves" else "binance" if mon_l == "usd" else (
+            "bcv" if has_ves else "binance"
+        )
+    moneda = "ves" if ruta == "bcv" else "usd"
+    categoria = "industrial" if "INDUSTRIAL" in nom_up else "comercial"
+    return moneda, categoria, ruta
+
+
+def _clave_par_lista(nombre: str) -> str:
+    """Clave canónica sin moneda/ruta para emparejar automáticamente listas VES <-> USD."""
+    norm = "".join(
+        c
+        for c in unicodedata.normalize("NFD", (nombre or "").lower())
+        if unicodedata.category(c) != "Mn"
+    )
+    sin_moneda = re.sub(r"\b(ves|usd|bcv|binance)\b", " ", norm)
+    return re.sub(r"\s+", " ", sin_moneda).strip()
+
+
+def _sincronizar_claves_auxiliares_listas(
+    repo: Any, mapeo: dict[str, dict[str, Any]]
+) -> None:
+    """Actualiza ``valid_pricelists_*`` y auto-empareja listas nuevas sin pisar pares existentes."""
+    if repo is None:
+        return
+    try:
+        usd_ids: list[str] = []
+        ves_ids: list[str] = []
+        ves_por_clave: dict[str, str] = {}
+        usd_por_clave: dict[str, str] = {}
+
+        def _sort_key(pid: str) -> tuple[int, str]:
+            return (0, f"{int(pid):09d}") if pid.isdigit() else (1, pid)
+
+        for pid in sorted(mapeo.keys(), key=_sort_key):
+            m = mapeo[pid]
+            if not str(pid).isdigit():
+                continue
+            ruta = _normalizar_ruta_local(m.get("ruta"))
+            moneda = str(m.get("moneda") or "").lower()
+            es_usd = ruta == "binance" or (not ruta and moneda == "usd")
+            es_ves = ruta == "bcv" or (not ruta and moneda == "ves")
+            nombre = str(m.get("nombre") or "").strip()
+            clave = _clave_par_lista(nombre) if nombre else ""
+            if es_usd:
+                usd_ids.append(pid)
+                if clave:
+                    usd_por_clave[clave] = pid
+            elif es_ves:
+                ves_ids.append(pid)
+                if clave:
+                    ves_por_clave[clave] = pid
+
+        if usd_ids:
+            repo.set_config("valid_pricelists_usd", ",".join(usd_ids))
+        if ves_ids:
+            repo.set_config("valid_pricelists_ves", ",".join(ves_ids))
+
+        if ves_por_clave and usd_por_clave:
+            pares_actuales: dict[str, str] = {}
+            crudo_pares = repo.get_config("pricelist_pares")
+            if crudo_pares:
+                with contextlib.suppress(Exception):
+                    datos_p = json.loads(crudo_pares)
+                    if isinstance(datos_p, dict):
+                        pares_actuales = {str(k): str(v) for k, v in datos_p.items()}
+            cambio_pares = False
+            for clave, ves_id in ves_por_clave.items():
+                usd_id = usd_por_clave.get(clave)
+                if usd_id and ves_id not in pares_actuales:
+                    pares_actuales[ves_id] = usd_id
+                    cambio_pares = True
+            if cambio_pares:
+                repo.set_config("pricelist_pares", json.dumps(pares_actuales))
+    except Exception as sync_err:
+        logger.debug("Sync claves auxiliares de listas: %s", sync_err)
+
+
+def _entrada_vigente_ahora(
+    entrada: Mapping[str, Any], ahora: datetime | None = None
+) -> bool:
+    """Evalúa si una entrada del mapeo está vigente en ``ahora`` (Caracas UTC-4)."""
+    if str(entrada.get("estado_vigencia") or "") == "archivada":
+        return False
+    desde_utc = entrada.get("desde_utc")
+    hasta_utc = entrada.get("hasta_utc")
+    if desde_utc or hasta_utc:
+        return evaluar_vigencia_lista(
+            active=True,
+            desde=desde_utc,
+            hasta=hasta_utc,
+            ahora=ahora,
+        ).vigente_ahora
+    return bool(entrada.get("vigente"))
+
+
+def _prioridad_respaldo_grupo(pid: str, entrada: Mapping[str, Any]) -> tuple[int, int]:
+    """Ordena candidatos vigentes de respaldo (Caracas / Industrial 4% e ID más reciente)."""
+    nom = "".join(
+        c
+        for c in unicodedata.normalize("NFD", str(entrada.get("nombre") or "").lower())
+        if unicodedata.category(c) != "Mn"
+    )
+    cat = str(entrada.get("categoria") or "").lower()
+    score = 0
+    if cat == "comercial":
+        if "pago" in nom and "foranea" not in nom and "maturin" not in nom:
+            score = 2
+        elif "foranea" not in nom and "maturin" not in nom:
+            score = 1
+    elif cat == "industrial":
+        if "4%" in nom or "4 %" in nom:
+            score = 2
+        elif "3%" in nom or "3 %" in nom:
+            score = 1
+    pid_num = int(pid) if str(pid).isdigit() else 0
+    return (score, pid_num)
+
+
+def sincronizar_vigencia_listas(
+    repo: Any, execute: Any, *, ahora: datetime | None = None
+) -> int:
+    """Sincroniza listas de precios de Odoo -> BD CxC (altas automáticas y vigencia horaria)."""
     if not execute:
         return 0
     try:
@@ -7761,24 +7919,133 @@ def sincronizar_vigencia_listas(repo: Any, execute: Any) -> int:
             "product.pricelist",
             "search_read",
             [[]],
-            {"fields": ["id", "active"], "context": {"active_test": False}},
+            {
+                "fields": ["id", "active", "name", "currency_id"],
+                "context": {"active_test": False},
+            },
         )
     except Exception as e:
         logger.warning("No se pudo leer la vigencia de las listas en Odoo: %s", e)
         return 0
     if not listas:
         return 0
-    activa_en_odoo = {str(x["id"]): bool(x.get("active")) for x in listas}
+
+    activas_ids = [int(x["id"]) for x in listas if x.get("id") and bool(x.get("active"))]
+    reglas_por_lista: dict[int, list[dict[str, Any]]] = {}
+    if activas_ids:
+        try:
+            reglas = (
+                execute(
+                    "product.pricelist.item",
+                    "search_read",
+                    [[["pricelist_id", "in", activas_ids]]],
+                    {"fields": ["pricelist_id", "date_start", "date_end"], "limit": 25000},
+                )
+                or []
+            )
+            for r in reglas:
+                pl_raw = r.get("pricelist_id")
+                pl_id = (
+                    int(pl_raw[0])
+                    if isinstance(pl_raw, list | tuple) and pl_raw
+                    else int(pl_raw or 0)
+                )
+                if pl_id:
+                    reglas_por_lista.setdefault(pl_id, []).append(r)
+        except Exception as e_items:
+            logger.debug("No se pudieron leer fechas de reglas en Odoo: %s", e_items)
+
+    info_odoo = {str(x["id"]): x for x in listas if x.get("id")}
     mapeo = dict(get_pricelist_mapeo(repo))
     cambios = 0
-    for pid, entrada in mapeo.items():
-        esperado = activa_en_odoo.get(str(pid))
-        if esperado is None or bool(entrada.get("vigente")) == esperado:
+
+    for pid, entrada in list(mapeo.items()):
+        x_odoo = info_odoo.get(str(pid))
+        if x_odoo is None:
             continue
-        mapeo[pid] = {**entrada, "vigente": esperado}
+        pid_int = int(pid) if str(pid).isdigit() else 0
+        reglas_pl = reglas_por_lista.get(pid_int)
+        vig = evaluar_vigencia_lista(
+            active=bool(x_odoo.get("active")),
+            reglas=reglas_pl,
+            ahora=ahora,
+        )
+        nueva = dict(entrada)
+        cambio_fila = bool(entrada.get("vigente")) != vig.vigente_ahora
+        nueva["vigente"] = vig.vigente_ahora
+
+        nombre_odoo = str(x_odoo.get("name") or "").strip()
+        if nombre_odoo:
+            if nueva.get("nombre") != nombre_odoo:
+                nueva["nombre"] = nombre_odoo
+                cambio_fila = True
+            if not _normalizar_ruta_local(nueva.get("ruta")):
+                _, _, ruta_inf = _inferir_metadata_lista_odoo(
+                    nombre_odoo, str(nueva.get("moneda") or "")
+                )
+                if ruta_inf:
+                    nueva["ruta"] = ruta_inf
+                    cambio_fila = True
+
+        if reglas_pl:
+            campos_vig = {
+                "estado_vigencia": vig.estado,
+                "desde": vig.desde_fecha,
+                "hasta": vig.hasta_fecha,
+                "desde_utc": vig.desde_utc or "",
+                "hasta_utc": vig.hasta_utc or "",
+            }
+            for k_v, val_v in campos_vig.items():
+                if str(nueva.get(k_v) or "") != str(val_v):
+                    nueva[k_v] = val_v
+                    cambio_fila = True
+        elif not bool(x_odoo.get("active")) and nueva.get("estado_vigencia"):
+            if nueva.get("estado_vigencia") != "archivada":
+                nueva["estado_vigencia"] = "archivada"
+                cambio_fila = True
+
+        if not cambio_fila:
+            continue
+        mapeo[pid] = nueva
         cambios += 1
+
+    # Descubrimiento automático de listas nuevas activas en Odoo (ej. Nov / Dic 2026)
+    for pid, x_odoo in info_odoo.items():
+        if pid in mapeo or not bool(x_odoo.get("active")):
+            continue
+        pid_int = int(pid) if pid.isdigit() else 0
+        nombre_odoo = str(x_odoo.get("name") or f"Lista #{pid}").strip()
+        cur_raw = x_odoo.get("currency_id")
+        moneda_odoo = (
+            str(cur_raw[1])
+            if isinstance(cur_raw, list | tuple) and len(cur_raw) > 1
+            else str(cur_raw or "")
+        )
+        moneda_inf, categoria_inf, ruta_inf = _inferir_metadata_lista_odoo(
+            nombre_odoo, moneda_odoo
+        )
+        vig = evaluar_vigencia_lista(
+            active=True,
+            reglas=reglas_por_lista.get(pid_int),
+            ahora=ahora,
+        )
+        mapeo[pid] = {
+            "moneda": moneda_inf,
+            "categoria": categoria_inf,
+            "ruta": ruta_inf,
+            "nombre": nombre_odoo,
+            "vigente": vig.vigente_ahora,
+            "estado_vigencia": vig.estado,
+            "desde": vig.desde_fecha,
+            "hasta": vig.hasta_fecha,
+            "desde_utc": vig.desde_utc or "",
+            "hasta_utc": vig.hasta_utc or "",
+        }
+        cambios += 1
+
     if cambios:
         set_pricelist_mapeo(mapeo, repo)
+        _sincronizar_claves_auxiliares_listas(repo, mapeo)
     return cambios
 
 
@@ -7809,34 +8076,29 @@ def get_pricelist_referencia_por_grupo(repo=None) -> dict[str, str]:
     return {}
 
 
-def get_pricelist_vigente_por_grupo(repo=None) -> dict[str, str | None]:
-    """Para cada grupo categoría x moneda, la lista de precios de referencia.
-
-    Usado por Inventario para la tabla comparativa -- ahí hace falta UN
-    precio por grupo, no una lista de candidatos como en el motor de
-    descuentos.
-
-    Manda la elección explícita de ``get_pricelist_referencia_por_grupo``,
-    siempre que esa lista siga vigente. Si el grupo no tiene referencia
-    configurada se cae al comportamiento anterior: cualquier lista vigente
-    del grupo. Ese respaldo era ambiguo cuando había más de una vigente
-    --terminaba quedando la última que devolviera el diccionario, o sea la
-    de id más alto por accidente-- y por eso existe ahora la elección
-    explícita; se conserva solo para que un grupo sin configurar no quede
-    sin ninguna referencia.
-    """
+def get_pricelist_vigente_por_grupo(
+    repo=None, *, ahora: datetime | None = None
+) -> dict[str, str | None]:
+    """Para cada grupo categoría x moneda, la lista de precios de referencia vigente."""
     mapeo = get_pricelist_mapeo(repo)
     referencias = get_pricelist_referencia_por_grupo(repo)
     result: dict[str, str | None] = {k: None for k in _CLASIFICACION_KEYS}
     for grupo, pid in referencias.items():
-        if mapeo.get(pid, {}).get("vigente"):
+        if _entrada_vigente_ahora(mapeo.get(pid, {}), ahora):
             result[grupo] = pid
+    candidatos_por_grupo: dict[str, list[tuple[tuple[int, int], str]]] = {
+        k: [] for k in _CLASIFICACION_KEYS
+    }
     for pid, m in mapeo.items():
         cat, mon = m.get("categoria"), m.get("moneda")
-        if cat and mon and m.get("vigente"):
+        if cat and mon and _entrada_vigente_ahora(m, ahora):
             key = f"{cat}_{mon}"
             if key in result and result[key] is None:
-                result[key] = pid
+                candidatos_por_grupo[key].append((_prioridad_respaldo_grupo(pid, m), pid))
+    for key, cands in candidatos_por_grupo.items():
+        if result[key] is None and cands:
+            cands.sort(key=lambda item: item[0], reverse=True)
+            result[key] = cands[0][1]
     return result
 
 
@@ -8911,8 +9173,183 @@ async def get_inventario_catalogo():
         raise HTTPException(status_code=500, detail=str(e)) from e
 
 
+@app.get("/api/inventario/listas-activas")
+async def get_inventario_listas_activas(
+    lista_id: int | None = None,
+    refresh: bool = False,
+    incluir_programadas: bool = True,
+):
+    """Devuelve todas las listas activas en Odoo con su estado de vigencia (UTC-4) e items."""
+    try:
+        repo = get_repo()
+        config = AppConfig.from_env()
+        execute = _connect(config.odoo)
+        iva_rate = float(config.engine.iva_rate)
+        ahora_utc = datetime.now(UTC)
+
+        if execute:
+            with contextlib.suppress(Exception):
+                sincronizar_vigencia_listas(repo, execute, ahora=ahora_utc)
+
+        mapeo = get_pricelist_mapeo(repo)
+        pricelists: list[dict[str, Any]] = []
+        rules: list[dict[str, Any]] = []
+        if execute:
+            pricelists = (
+                execute(
+                    "product.pricelist",
+                    "search_read",
+                    [[["active", "=", True]]],
+                    {"fields": ["id", "name", "currency_id", "active"], "order": "id desc"},
+                )
+                or []
+            )
+            pl_ids = [int(p["id"]) for p in pricelists if p.get("id")]
+            if pl_ids:
+                rules = (
+                    execute(
+                        "product.pricelist.item",
+                        "search_read",
+                        [
+                            [
+                                ["pricelist_id", "in", pl_ids],
+                                ["compute_price", "=", "fixed"],
+                            ]
+                        ],
+                        {
+                            "fields": [
+                                "pricelist_id",
+                                "product_tmpl_id",
+                                "fixed_price",
+                                "date_start",
+                                "date_end",
+                            ],
+                            "limit": 25000,
+                        },
+                    )
+                    or []
+                )
+
+        rules_by_pl: dict[int, list[dict[str, Any]]] = {}
+        for r in rules:
+            pl_raw = r.get("pricelist_id")
+            pl_int = (
+                int(pl_raw[0])
+                if isinstance(pl_raw, list | tuple) and pl_raw
+                else int(pl_raw or 0)
+            )
+            if pl_int:
+                rules_by_pl.setdefault(pl_int, []).append(r)
+
+        listas_meta: list[dict[str, Any]] = []
+        orden_estado = {"vigente": 0, "futura": 1, "vencida": 2, "archivada": 3}
+        for pl in pricelists:
+            pid_int = int(pl["id"])
+            pid_str = str(pid_int)
+            nom = str(pl.get("name") or f"Lista #{pid_str}").strip()
+            cur_raw = pl.get("currency_id")
+            cur_nom = (
+                str(cur_raw[1])
+                if isinstance(cur_raw, list | tuple) and len(cur_raw) > 1
+                else "USD"
+            )
+            pl_rules = rules_by_pl.get(pid_int, [])
+            vig = evaluar_vigencia_lista(active=True, reglas=pl_rules, ahora=ahora_utc)
+            if not incluir_programadas and vig.estado == "futura":
+                continue
+            mon_inf, cat_inf, ruta_inf = _inferir_metadata_lista_odoo(nom, cur_nom)
+            entrada_map = mapeo.get(pid_str) or {}
+            ruta_eff = _normalizar_ruta_local(entrada_map.get("ruta")) or ruta_inf
+            mon_eff = str(entrada_map.get("moneda") or mon_inf).upper()
+            cat_eff = str(entrada_map.get("categoria") or cat_inf)
+            listas_meta.append(
+                {
+                    "lista_id": pid_int,
+                    "nombre": nom,
+                    "moneda": mon_eff,
+                    "categoria": cat_eff,
+                    "ruta_pago": ruta_eff,
+                    "ruta_pago_label": _etiqueta_ruta_local(ruta_eff),
+                    "reglas_count": len(pl_rules),
+                    **vig.a_dict(),
+                }
+            )
+
+        listas_meta.sort(
+            key=lambda x: (orden_estado.get(str(x["estado"]), 9), -int(x["lista_id"]))
+        )
+        resumen = {
+            "vigentes": sum(1 for x in listas_meta if x["estado"] == "vigente"),
+            "futuras": sum(1 for x in listas_meta if x["estado"] == "futura"),
+            "vencidas": sum(1 for x in listas_meta if x["estado"] == "vencida"),
+            "total_activas_odoo": len(pricelists),
+        }
+
+        seleccionada: dict[str, Any] | None = None
+        if lista_id is not None:
+            seleccionada = next(
+                (x for x in listas_meta if int(x["lista_id"]) == int(lista_id)), None
+            )
+        if seleccionada is None:
+            seleccionada = next((x for x in listas_meta if x["vigente_ahora"]), None)
+        if seleccionada is None and listas_meta:
+            seleccionada = listas_meta[0]
+
+        items_out: list[dict[str, Any]] = []
+        if seleccionada is not None:
+            sel_id = int(seleccionada["lista_id"])
+            es_vigente_sel = bool(seleccionada["vigente_ahora"])
+            precios_sel: dict[int, float] = {}
+            for r in rules_by_pl.get(sel_id, []):
+                if es_vigente_sel and not regla_vigente_en(r, ahora_utc):
+                    continue
+                pt_raw = r.get("product_tmpl_id")
+                pt_id = (
+                    int(pt_raw[0])
+                    if isinstance(pt_raw, list | tuple) and pt_raw
+                    else None
+                )
+                if pt_id is not None:
+                    precios_sel[pt_id] = float(r.get("fixed_price") or 0.0)
+
+            for p in repo.all_catalogo():
+                if not p.producto_id.isdigit():
+                    continue
+                pid = int(p.producto_id)
+                if pid not in precios_sel:
+                    continue
+                base = precios_sel[pid]
+                m = re.search(r"\(([^)]*)\)\s*$", (p.nombre or "").strip())
+                items_out.append(
+                    {
+                        "producto_id": p.producto_id,
+                        "codigo": p.codigo,
+                        "nombre": p.nombre,
+                        "marca": p.marca,
+                        "presentacion": m.group(1).strip().upper() if m else "",
+                        "precio_sin_iva": round(base, 2),
+                        "precio_con_iva": round(base * (1 + iva_rate), 2),
+                    }
+                )
+            items_out.sort(key=lambda r: r["nombre"])
+
+        return {
+            "ahora_caracas": ahora_utc.astimezone(TZ_CARACAS).strftime("%Y-%m-%d %H:%M"),
+            "resumen": resumen,
+            "listas": listas_meta,
+            "lista_seleccionada": seleccionada,
+            "iva_rate": iva_rate,
+            "items": items_out,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        raise HTTPException(status_code=500, detail=str(e)) from e
+
+
 @app.get("/api/inventario/comparativo")
-async def get_inventario_comparativo(categoria: str):
+async def get_inventario_comparativo(categoria: str, refresh: bool = False):
     """Tabla comparativa USD vs VES para una categoría (Industrial o
 
     Comercial), estilo las sub-pestañas de Auditoría (pedido explícito
@@ -8923,8 +9360,8 @@ async def get_inventario_comparativo(categoria: str):
 
     Usa ``get_pricelist_vigente_por_grupo`` (mapeo unificado) para saber
     CUÁL lista es "la" vigente de cada moneda en esta categoría -- si
-    todavía no se marcó ninguna como vigente, ese lado queda vacío
-    (``None``) en vez de adivinar.
+    todavía no se marcó ninguna como vigente, intenta sincronizar desde
+    Odoo antes de responder vacío.
     """
     try:
         if categoria not in ("industrial", "comercial"):
@@ -8934,10 +9371,19 @@ async def get_inventario_comparativo(categoria: str):
         repo = get_repo()
         config = AppConfig.from_env()
         execute = _connect(config.odoo)
-        vigentes = get_pricelist_vigente_por_grupo(repo)
+        ahora_utc = datetime.now(UTC)
+        vigentes = get_pricelist_vigente_por_grupo(repo, ahora=ahora_utc)
+        if execute and (refresh or all(v is None for v in vigentes.values())):
+            with contextlib.suppress(Exception):
+                sincronizar_vigencia_listas(repo, execute, ahora=ahora_utc)
+            vigentes = get_pricelist_vigente_por_grupo(repo, ahora=ahora_utc)
+
         usd_id_str = vigentes.get(f"{categoria}_usd")
         ves_id_str = vigentes.get(f"{categoria}_ves")
         iva_rate = float(config.engine.iva_rate)
+        mapeo = get_pricelist_mapeo(repo)
+        usd_info = mapeo.get(str(usd_id_str), {}) if usd_id_str else {}
+        ves_info = mapeo.get(str(ves_id_str), {}) if ves_id_str else {}
 
         catalogo = repo.all_catalogo()
         cand_ids = [int(x) for x in (usd_id_str, ves_id_str) if x]
@@ -8956,9 +9402,19 @@ async def get_inventario_comparativo(categoria: str):
                         ["compute_price", "=", "fixed"],
                     ]
                 ],
-                {"fields": ["pricelist_id", "product_tmpl_id", "fixed_price"]},
+                {
+                    "fields": [
+                        "pricelist_id",
+                        "product_tmpl_id",
+                        "fixed_price",
+                        "date_start",
+                        "date_end",
+                    ]
+                },
             )
             for r in rules:
+                if not regla_vigente_en(r, ahora_utc):
+                    continue
                 pl_raw = r.get("pricelist_id")
                 pl_id = pl_raw[0] if isinstance(pl_raw, list | tuple) else pl_raw
                 pt_raw = r.get("product_tmpl_id")
@@ -8995,6 +9451,28 @@ async def get_inventario_comparativo(categoria: str):
             "categoria": categoria,
             "usd_lista_id": usd_id_str,
             "ves_lista_id": ves_id_str,
+            "usd_lista_nombre": str(usd_info.get("nombre") or "") if usd_id_str else "",
+            "ves_lista_nombre": str(ves_info.get("nombre") or "") if ves_id_str else "",
+            "usd_vigencia": (
+                evaluar_vigencia_lista(
+                    active=True,
+                    desde=usd_info.get("desde_utc"),
+                    hasta=usd_info.get("hasta_utc"),
+                    ahora=ahora_utc,
+                ).a_dict()
+                if usd_id_str
+                else None
+            ),
+            "ves_vigencia": (
+                evaluar_vigencia_lista(
+                    active=True,
+                    desde=ves_info.get("desde_utc"),
+                    hasta=ves_info.get("hasta_utc"),
+                    ahora=ahora_utc,
+                ).a_dict()
+                if ves_id_str
+                else None
+            ),
             "iva_rate": iva_rate,
             "items": items,
         }
