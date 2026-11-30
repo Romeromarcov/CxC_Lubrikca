@@ -39,10 +39,22 @@ ningún número.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from typing import Any
+from zoneinfo import ZoneInfo
+
+
+def _cargar_tz_caracas() -> tzinfo:
+    try:
+        return ZoneInfo("America/Caracas")
+    except Exception:
+        return timezone(timedelta(hours=-4))
+
+
+TZ_CARACAS: tzinfo = _cargar_tz_caracas()
 
 
 def primera_activa(ids: list[int], activos: AbstractSet[int]) -> int | None:
@@ -336,6 +348,199 @@ def vigencia_efectiva(reglas: list[dict[str, Any]]) -> VigenciaEfectiva:
         reglas=len(reglas),
         con_desde=len(desde),
         con_hasta=len(hasta),
+    )
+
+
+def _normalizar_ahora_utc(ahora: datetime | None) -> datetime:
+    if ahora is None:
+        return datetime.now(UTC)
+    if ahora.tzinfo is None:
+        return ahora.replace(tzinfo=TZ_CARACAS).astimezone(UTC)
+    return ahora.astimezone(UTC)
+
+
+def _parsear_fecha_odoo_utc(valor: Any, *, fin_de_dia: bool = False) -> datetime | None:
+    """Convierte una fecha/hora de Odoo (UTC naive o YYYY-MM-DD Caracas) a UTC aware."""
+    if valor in (None, False, ""):
+        return None
+    txt = str(valor).strip()
+    if not txt or txt.upper() in ("N/A", "NONE", "FALSE", "NULL"):
+        return None
+    if txt.endswith("Z"):
+        txt = txt[:-1] + "+00:00"
+    solo_fecha = len(txt) == 10 and "T" not in txt and " " not in txt
+    try:
+        dt = datetime.fromisoformat(txt)
+    except ValueError:
+        try:
+            dt = datetime.fromisoformat(txt[:19])
+        except ValueError:
+            return None
+    if solo_fecha:
+        if fin_de_dia:
+            dt = dt.replace(hour=23, minute=59, second=59)
+        else:
+            dt = dt.replace(hour=0, minute=0, second=0)
+        return dt.replace(tzinfo=TZ_CARACAS).astimezone(UTC)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def regla_vigente_en(regla: Mapping[str, Any], ahora_utc: datetime | None = None) -> bool:
+    """Indica si una regla ``product.pricelist.item`` está activa en ``ahora_utc``."""
+    ref = _normalizar_ahora_utc(ahora_utc)
+    ds = _parsear_fecha_odoo_utc(regla.get("date_start"), fin_de_dia=False)
+    de = _parsear_fecha_odoo_utc(regla.get("date_end"), fin_de_dia=True)
+    return (ds is None or ref >= ds) and (de is None or ref <= de)
+
+
+def _fmt_local(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    return dt.astimezone(TZ_CARACAS).strftime("%Y-%m-%d %H:%M")
+
+
+def _fmt_utc(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    return dt.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _fmt_fecha(dt: datetime | None) -> str:
+    if dt is None:
+        return ""
+    return dt.astimezone(TZ_CARACAS).strftime("%Y-%m-%d")
+
+
+@dataclass(frozen=True)
+class EstadoVigenciaLista:
+    """Resultado de vigencia temporal de una lista de precios en hora Venezuela."""
+
+    estado: str  # "vigente" | "futura" | "vencida" | "archivada"
+    vigente_ahora: bool
+    desde_utc: str | None
+    hasta_utc: str | None
+    desde_local: str | None
+    hasta_local: str | None
+    desde_fecha: str
+    hasta_fecha: str
+    etiqueta: str
+    reglas_vigentes: int
+    reglas_totales: int
+
+    def a_dict(self) -> dict[str, Any]:
+        return {
+            "estado": self.estado,
+            "vigente_ahora": self.vigente_ahora,
+            "desde_utc": self.desde_utc,
+            "hasta_utc": self.hasta_utc,
+            "desde_local": self.desde_local,
+            "hasta_local": self.hasta_local,
+            "desde_fecha": self.desde_fecha,
+            "hasta_fecha": self.hasta_fecha,
+            "etiqueta": self.etiqueta,
+            "reglas_vigentes": self.reglas_vigentes,
+            "reglas_totales": self.reglas_totales,
+        }
+
+
+def _construir_etiqueta_vigencia(
+    estado: str,
+    desde_local: str | None,
+    hasta_local: str | None,
+) -> str:
+    if estado == "archivada":
+        return "Archivada en Odoo"
+    if estado == "futura":
+        return f"Programada (inicia {desde_local})" if desde_local else "Programada"
+    if estado == "vencida":
+        return f"Vencida (terminó {hasta_local})" if hasta_local else "Vencida"
+    if hasta_local:
+        return f"Vigente (hasta {hasta_local})"
+    if desde_local:
+        return f"Vigente (desde {desde_local})"
+    return "Vigente"
+
+
+def evaluar_vigencia_lista(
+    *,
+    active: bool = True,
+    reglas: Sequence[Mapping[str, Any]] | None = None,
+    desde: Any = None,
+    hasta: Any = None,
+    ahora: datetime | None = None,
+) -> EstadoVigenciaLista:
+    """Evalúa si una lista de precios está vigente hoy/ahora en hora Caracas (UTC-4)."""
+    ahora_utc = _normalizar_ahora_utc(ahora)
+    reglas_seq = list(reglas or [])
+
+    if reglas_seq:
+        parsed: list[tuple[datetime | None, datetime | None, bool]] = []
+        for r in reglas_seq:
+            ds = _parsear_fecha_odoo_utc(r.get("date_start"), fin_de_dia=False)
+            de = _parsear_fecha_odoo_utc(r.get("date_end"), fin_de_dia=True)
+            ok = (ds is None or ahora_utc >= ds) and (de is None or ahora_utc <= de)
+            parsed.append((ds, de, ok))
+        all_starts = [ds for ds, _de, _ok in parsed if ds is not None]
+        all_ends = [de for _ds, de, _ok in parsed if de is not None]
+        n_ok = sum(1 for _ds, _de, ok in parsed if ok)
+
+        if not active:
+            d_dt = min(all_starts) if all_starts else None
+            h_dt = max(all_ends) if all_ends and len(all_ends) == len(parsed) else None
+            estado = "archivada"
+            vigente_ahora = False
+        elif n_ok > 0:
+            ok_rows = [(ds, de) for ds, de, ok in parsed if ok]
+            ok_starts = [ds for ds, _ in ok_rows if ds is not None]
+            ok_ends = [de for _, de in ok_rows if de is not None]
+            d_dt = min(ok_starts) if ok_starts else None
+            h_dt = max(ok_ends) if ok_ends and len(ok_ends) == len(ok_rows) else None
+            estado = "vigente"
+            vigente_ahora = True
+        else:
+            future_starts = [ds for ds, _de, _ok in parsed if ds is not None and ds > ahora_utc]
+            if future_starts:
+                d_dt = min(future_starts)
+                h_dt = max(all_ends) if all_ends and len(all_ends) == len(parsed) else None
+                estado = "futura"
+            else:
+                d_dt = min(all_starts) if all_starts else None
+                h_dt = max(all_ends) if all_ends else None
+                estado = "vencida"
+            vigente_ahora = False
+    else:
+        d_dt = _parsear_fecha_odoo_utc(desde, fin_de_dia=False)
+        h_dt = _parsear_fecha_odoo_utc(hasta, fin_de_dia=True)
+        n_ok = 0
+        if not active:
+            estado = "archivada"
+            vigente_ahora = False
+        elif d_dt is not None and ahora_utc < d_dt:
+            estado = "futura"
+            vigente_ahora = False
+        elif h_dt is not None and ahora_utc > h_dt:
+            estado = "vencida"
+            vigente_ahora = False
+        else:
+            estado = "vigente"
+            vigente_ahora = True
+
+    d_loc = _fmt_local(d_dt)
+    h_loc = _fmt_local(h_dt)
+    return EstadoVigenciaLista(
+        estado=estado,
+        vigente_ahora=vigente_ahora,
+        desde_utc=_fmt_utc(d_dt),
+        hasta_utc=_fmt_utc(h_dt),
+        desde_local=d_loc,
+        hasta_local=h_loc,
+        desde_fecha=_fmt_fecha(d_dt),
+        hasta_fecha=_fmt_fecha(h_dt),
+        etiqueta=_construir_etiqueta_vigencia(estado, d_loc, h_loc),
+        reglas_vigentes=n_ok,
+        reglas_totales=len(reglas_seq),
     )
 
 
