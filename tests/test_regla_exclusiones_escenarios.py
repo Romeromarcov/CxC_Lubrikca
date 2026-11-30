@@ -43,9 +43,9 @@ def test_sin_exclusiones_ambos_descuentos_se_apilan():
     bandeja = calcular_factura(_inp())
 
     assert bandeja.ncs_calculadas == Decimal("100.00")
-    # 1000 de base, 5% de volumen.
-    assert bandeja.total_descuentos == Decimal("50.00")
-    assert bandeja.total_motor == Decimal("850.00")
+    # Cascada: 1000 - 100 (obsequio) = 900 remanente -> 5% de volumen = 45.00.
+    assert bandeja.total_descuentos == Decimal("45.00")
+    assert bandeja.total_motor == Decimal("855.00")
 
 
 def test_exclusion_anula_el_componente_de_menor_valor():
@@ -59,7 +59,7 @@ def test_exclusion_anula_el_componente_de_menor_valor():
 
 
 def test_exclusion_tambien_se_refleja_en_los_teoricos():
-    """El teórico debe cuadrar con el neto: 100 (obsequio), no 150."""
+    """El teórico debe cuadrar con el neto: 100 (obsequio), no 145."""
     excl = ExclusionRegla(regla_tipo_a="primera_compra", regla_tipo_b="volumen", activo=True)
     bandeja = calcular_factura(_inp([excl]))
 
@@ -71,7 +71,7 @@ def test_exclusion_inactiva_no_excluye_nada():
     bandeja = calcular_factura(_inp([excl]))
 
     assert bandeja.ncs_calculadas == Decimal("100.00")
-    assert bandeja.total_descuentos == Decimal("50.00")
+    assert bandeja.total_descuentos == Decimal("45.00")
 
 
 def test_exclusion_entre_componentes_que_no_compiten_no_hace_nada():
@@ -80,7 +80,7 @@ def test_exclusion_entre_componentes_que_no_compiten_no_hace_nada():
     bandeja = calcular_factura(_inp([excl]))
 
     assert bandeja.ncs_calculadas == Decimal("100.00")
-    assert bandeja.total_descuentos == Decimal("50.00")
+    assert bandeja.total_descuentos == Decimal("45.00")
 
 
 def test_alias_legacy_produce_el_mismo_resultado_que_el_canonico():
@@ -106,7 +106,7 @@ def test_exclusion_con_tipo_desconocido_se_ignora_sin_romper():
     bandeja = calcular_factura(_inp([excl]))
 
     assert bandeja.ncs_calculadas == Decimal("100.00")
-    assert bandeja.total_descuentos == Decimal("50.00")
+    assert bandeja.total_descuentos == Decimal("45.00")
 
 
 def test_normalizacion_de_alias():

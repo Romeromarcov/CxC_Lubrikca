@@ -1706,7 +1706,7 @@ document.addEventListener("DOMContentLoaded", () => {
                                 <td>${estado2}</td>
                                 <td>${teorico2}</td>
                                 <td>${nc2}</td>
-                                <td>${btnDetalleReglas(item)} ${btnDescuentoNoOtorgado(item, 'loadBandeja')}</td>
+                                <td>${btnDetalleReglas(item)}</td>
                             `;
                             bandeja2TableBody.appendChild(row);
                         });
@@ -2090,9 +2090,6 @@ document.addEventListener("DOMContentLoaded", () => {
             const ajBadgeVenta = item.tiene_ajustes_descuento
                 ? `<div><span class="state-badge" style="background:#ede9fe;color:#5b21b6;font-size:0.7rem;">✏️ Desc. Ajustado</span></div>`
                 : '';
-            const btnAjustarVenta = (item.puede_ajustar_descuentos && typeof window.abrirModalAjustesDescuentos === "function")
-                ? `<button class="btn-secondary" style="padding:4px 8px;font-size:0.75rem;margin-top:3px;background:#ede9fe;color:#5b21b6;border-color:#c4b5fd;" onclick="abrirModalAjustesDescuentos('${item.so_id}')">✏️ Ajustar Desc.</button>`
-                : '';
 
             row.innerHTML = `
                 <td><strong>${item.so_id}</strong>${ajBadgeVenta}</td>
@@ -2116,7 +2113,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 <td>${pagadaCell}</td>
                 <td><strong style="color:${item.saldo_cxc > 0 ? '#b91c1c' : '#059669'};">${fmt(item.saldo_cxc)}</strong></td>
                 <td>${revisarCell}</td>
-                <td><button class="btn-primary" style="padding:4px 8px;font-size:0.75rem" onclick="abrirModalDetalleOrden('${item.so_id}')">Ver Detalle</button>${btnAjustarVenta}</td>
+                <td><button class="btn-primary" style="padding:4px 8px;font-size:0.75rem" onclick="abrirModalDetalleOrden('${item.so_id}')">Ver Detalle</button></td>
                 <td><button class="btn-primary" style="padding:4px 8px;font-size:0.75rem;background:#0369a1" onclick="abrirModalPagosOrden('${item.so_id}')">Ver Pagos</button></td>
             `;
             tbody.appendChild(row);
@@ -2330,13 +2327,216 @@ document.addEventListener("DOMContentLoaded", () => {
             <div style="display:flex;flex-wrap:wrap;gap:0.9rem 1.5rem;padding:0.6rem 1rem;font-size:0.85rem;">
                 ${campo('N/C Aplicada', fmt(item.total_nc_aplicada))}
                 ${campo('N/D Aplicada', fmt(item.total_nd_aplicada))}
-                ${campo('Desc. Pendiente', descMontoPct(item.descuento_pendiente_aplicar, item.descuento_pendiente_aplicar_pct)
-                    + (item.descuento_pendiente_aplicar > 0.05 ? `<div style="margin-top:4px">${btnDescuentoNoOtorgado(item, 'loadVentas')}</div>` : ''))}
+                ${campo('Desc. Pendiente', descMontoPct(item.descuento_pendiente_aplicar, item.descuento_pendiente_aplicar_pct))}
                 ${campo('Desc. Sistema', descMontoPct(item.descuento_aplicado_sistema, item.descuento_aplicado_sistema_pct), item.descuento_aplicado_sistema_motivo ?? '')}
                 ${campo('Orden Real c/ Desc. Teóricos', `${fmt(item.orden_real_subtotal_teoricos)}${item.orden_real_subtotal_teoricos_bloqueado ? ' 🔒' : ''}`, 'Cuánto debería costar la orden si se aplicaran TODOS los descuentos que calcula el motor (aplicados o no) -- valor hipotético, no el saldo real')}
             </div>
         `;
     }
+
+    function _escDetalleHtml(s) {
+        return String(s == null ? "" : s)
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;");
+    }
+
+    function _renderDetalleOrdenDescuentos(soId, ajustesData) {
+        const cont = document.getElementById("modal-detalle-orden-descuentos");
+        if (!cont) return;
+        if (!ajustesData) {
+            cont.innerHTML = "";
+            return;
+        }
+        const resumen = ajustesData.resumen || {};
+        const items = Array.isArray(ajustesData.motor_items)
+            ? ajustesData.motor_items
+            : (Array.isArray(resumen.motor_items) ? resumen.motor_items : []);
+        const especiales = Array.isArray(ajustesData.especiales)
+            ? ajustesData.especiales
+            : (Array.isArray(resumen.especiales) ? resumen.especiales : []);
+        const puedeEditar = Boolean(ajustesData.puede_editar);
+        const fmt = (val) => new Intl.NumberFormat('es-US', { style: 'currency', currency: 'USD' }).format(val || 0);
+
+        if (items.length === 0 && especiales.length === 0) {
+            cont.innerHTML = `
+                <div style="padding:0.75rem 1rem; background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; font-size:0.84rem; color:#64748b; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                    <span>ℹ️ El motor no sugiere descuentos automáticos para esta orden.</span>
+                    ${puedeEditar && typeof window.abrirModalAjustesDescuentos === "function"
+                        ? `<button type="button" class="btn btn-secondary" style="padding:0.28rem 0.65rem; font-size:0.76rem;" onclick="abrirModalAjustesDescuentos('${_escDetalleHtml(soId)}')">➕ Agregar descuento especial</button>`
+                        : ""}
+                </div>`;
+            return;
+        }
+
+        const motivoPrevio = (items.find(m => m.excluido && m.motivo_exclusion) || {}).motivo_exclusion || "";
+        const todosMarcados = items.length > 0 && items.every(m => Boolean(m.excluido));
+        const nMarcados = items.filter(m => Boolean(m.excluido)).length;
+
+        const filasHtml = items.map((m, idx) => {
+            const checked = m.excluido ? "checked" : "";
+            const disabled = puedeEditar ? "" : "disabled";
+            const proyBadge = m.proyectado
+                ? ` <span class="state-badge" style="background:#fef3c7;color:#92400e;font-size:0.68rem;">Proyectado</span>`
+                : "";
+            const ridBadge = m.regla_id
+                ? ` <code style="font-size:0.72rem;background:#f1f5f9;padding:1px 5px;border-radius:4px;color:#334155;">${_escDetalleHtml(m.regla_id)}</code>`
+                : "";
+            const estadoBadge = m.excluido
+                ? `<span class="state-badge" style="background:#fee2e2;color:#991b1b;font-size:0.7rem;font-weight:700;">No aplica</span>`
+                : `<span class="state-badge" style="background:#dcfce7;color:#166534;font-size:0.7rem;font-weight:700;">Aplica</span>`;
+            const strikeStyle = m.excluido ? "text-decoration:line-through;opacity:0.65;" : "";
+            return `
+                <tr data-mdo-row="${idx}" style="${m.excluido ? 'background:#fff5f5;' : ''}">
+                    <td style="width:42px; text-align:center;">
+                        <input type="checkbox" class="mdo-chk-desc"
+                            data-origen="${_escDetalleHtml(m.origen || '')}"
+                            data-regla-id="${_escDetalleHtml(m.regla_id || '')}"
+                            ${checked} ${disabled}
+                            style="width:16px;height:16px;cursor:${puedeEditar ? 'pointer' : 'not-allowed'};">
+                    </td>
+                    <td>
+                        <div style="${strikeStyle}font-weight:600;color:#0f172a;">${_escDetalleHtml(m.descripcion || m.origen)}${ridBadge}${proyBadge}</div>
+                        <div style="font-size:0.73rem;color:#64748b;">Componente: ${_escDetalleHtml(m.origen || 'motor')}${m.motivo_exclusion ? ' · Motivo: ' + _escDetalleHtml(m.motivo_exclusion) : ''}</div>
+                    </td>
+                    <td style="text-align:right; font-weight:700; ${strikeStyle}">${fmt(m.monto_usd)}</td>
+                    <td style="text-align:center; width:95px;">${estadoBadge}</td>
+                </tr>`;
+        }).join("");
+
+        const especialesHtml = especiales.length > 0
+            ? `<div style="margin-top:0.5rem; font-size:0.8rem; color:#475569;">
+                <strong>Descuentos especiales activos:</strong>
+                ${especiales.map(e => `<span class="state-badge" style="background:#ede9fe;color:#5b21b6;margin-left:4px;">${_escDetalleHtml(e.descripcion || 'Especial')}: ${fmt(e.monto_calculado_usd)}</span>`).join(" ")}
+               </div>`
+            : "";
+
+        cont.innerHTML = `
+            <div style="padding:0.9rem 1rem; background:#f8fafc; border:1px solid #cbd5e1; border-left:4px solid #1f6f5c; border-radius:10px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:0.65rem;">
+                    <div>
+                        <strong style="font-size:0.92rem; color:#0f172a;">🎯 Descuentos Sugeridos por el Motor (Selección Individual)</strong>
+                        <div style="font-size:0.78rem; color:#475569;">Marca la casilla de los descuentos que <strong>NO aplican</strong> a esta orden. Los no marcados siguen vigentes.</div>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                        ${items.length > 0 ? `
+                        <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.82rem; font-weight:700; color:#991b1b; background:#fef2f2; border:1px solid #fecaca; padding:0.3rem 0.65rem; border-radius:6px; cursor:${puedeEditar ? 'pointer' : 'not-allowed'};">
+                            <input type="checkbox" id="mdo-chk-all" ${todosMarcados ? 'checked' : ''} ${puedeEditar ? '' : 'disabled'} style="width:15px;height:15px;">
+                            Seleccionar todos (Ninguno aplica)
+                        </label>` : ""}
+                        <span id="mdo-excl-counter" style="font-size:0.76rem; color:#64748b;">${nMarcados} de ${items.length} marcados como «No aplica»</span>
+                    </div>
+                </div>
+                ${items.length > 0 ? `
+                <div style="overflow-x:auto;">
+                    <table class="cxc-table" style="font-size:0.83rem; margin-bottom:0.6rem; background:#fff;">
+                        <thead>
+                            <tr>
+                                <th style="text-align:center; width:42px;" title="Marcar si el descuento NO aplica">No aplica</th>
+                                <th>Descuento / Regla sugerida</th>
+                                <th style="text-align:right; width:120px;">Monto USD</th>
+                                <th style="text-align:center; width:95px;">Estado</th>
+                            </tr>
+                        </thead>
+                        <tbody id="mdo-descuentos-tbody">${filasHtml}</tbody>
+                    </table>
+                </div>` : ""}
+                ${especialesHtml}
+                ${puedeEditar ? `
+                <div style="display:flex; gap:0.6rem; align-items:center; flex-wrap:wrap; margin-top:0.5rem;">
+                    <input type="text" id="mdo-motivo-excl" value="${_escDetalleHtml(motivoPrevio)}" placeholder="Motivo opcional (ej. Cliente no cumplió condición / no se ofreció)" style="flex:1; min-width:220px; padding:0.4rem 0.65rem; border:1px solid #cbd5e1; border-radius:6px; font-size:0.82rem;">
+                    <button type="button" class="btn btn-primary" id="mdo-btn-guardar-excl" onclick="window.guardarExclusionesDetalleOrden('${_escDetalleHtml(soId)}')" style="padding:0.42rem 0.9rem; font-size:0.82rem;">💾 Guardar selección</button>
+                    ${typeof window.abrirModalAjustesDescuentos === "function"
+                        ? `<button type="button" class="btn btn-secondary" onclick="abrirModalAjustesDescuentos('${_escDetalleHtml(soId)}')" style="padding:0.4rem 0.7rem; font-size:0.78rem;">➕ Descuento especial</button>`
+                        : ""}
+                    <span id="mdo-excl-msg" style="font-size:0.82rem;"></span>
+                </div>` : `<div style="font-size:0.78rem; color:#64748b; margin-top:0.35rem;">🔒 Modo lectura para esta orden.</div>`}
+            </div>
+        `;
+
+        const chkAll = document.getElementById("mdo-chk-all");
+        const chks = Array.from(cont.querySelectorAll(".mdo-chk-desc"));
+        const counter = document.getElementById("mdo-excl-counter");
+        const syncCounter = () => {
+            const marcados = chks.filter(c => c.checked).length;
+            if (counter) counter.textContent = `${marcados} de ${chks.length} marcados como «No aplica»`;
+            if (chkAll) {
+                chkAll.checked = chks.length > 0 && marcados === chks.length;
+                chkAll.indeterminate = marcados > 0 && marcados < chks.length;
+            }
+        };
+        if (chkAll) {
+            chkAll.indeterminate = nMarcados > 0 && nMarcados < chks.length;
+            chkAll.addEventListener("change", () => {
+                chks.forEach(c => { if (!c.disabled) c.checked = chkAll.checked; });
+                syncCounter();
+            });
+        }
+        chks.forEach(c => c.addEventListener("change", syncCounter));
+    }
+
+    window.guardarExclusionesDetalleOrden = async function(soId) {
+        const cont = document.getElementById("modal-detalle-orden-descuentos");
+        if (!cont || !soId) return;
+        const btn = document.getElementById("mdo-btn-guardar-excl");
+        const msg = document.getElementById("mdo-excl-msg");
+        const motivoInput = document.getElementById("mdo-motivo-excl");
+        const chks = Array.from(cont.querySelectorAll(".mdo-chk-desc"));
+        const exclusiones = chks.filter(c => c.checked).map(c => ({
+            descuento_origen: c.getAttribute("data-origen") || "",
+            regla_id: c.getAttribute("data-regla-id") || "",
+        }));
+        const motivo = (motivoInput ? motivoInput.value.trim() : "") || "Descuento marcado como No aplica en Detalle de Orden";
+
+        if (btn) btn.disabled = true;
+        if (msg) { msg.textContent = "Guardando..."; msg.style.color = "#475569"; }
+        try {
+            const res = await fetch(`/api/ordenes/${encodeURIComponent(soId)}/ajustes-descuentos/sincronizar-exclusiones`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ excluidos: exclusiones, motivo }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                throw new Error(data.detail || ("HTTP " + res.status));
+            }
+            if (typeof loadVentas === "function") await loadVentas();
+            if (typeof loadBandeja === "function") loadBandeja();
+            if (typeof loadReporte === "function") loadReporte();
+            if (typeof loadAuditoria === "function") loadAuditoria();
+            if (window.CxC && window.CxC.ventas && typeof window.CxC.ventas.cargar === "function") {
+                window.CxC.ventas.cargar();
+            }
+            _renderDetalleOrdenResumen(ventasData.find(it => it.so_id === soId));
+            const resDet = await fetch(`/api/ventas/${encodeURIComponent(soId)}/detalle`);
+            if (resDet.ok) {
+                const detActualizado = await resDet.json();
+                _detalleOrdenData = {
+                    real_orden: detActualizado.real_orden,
+                    real_factura: detActualizado.real_factura,
+                    teorico_ves: detActualizado.teorico_ves,
+                    teorico_usd: detActualizado.teorico_usd,
+                };
+                _renderDetalleOrdenDescuentos(soId, detActualizado.ajustes_descuento);
+                const modoSel = document.getElementById("modal-detalle-orden-modo");
+                _renderDetalleOrdenModo(modoSel ? modoSel.value : "real_orden");
+            }
+            const msgPost = document.getElementById("mdo-excl-msg");
+            if (msgPost) {
+                msgPost.textContent = "✓ Selección guardada.";
+                msgPost.style.color = "#059669";
+            }
+        } catch (err) {
+            if (msg) {
+                msg.textContent = "✕ " + (err.message || "Error al guardar");
+                msg.style.color = "#dc2626";
+            }
+        } finally {
+            const btnPost = document.getElementById("mdo-btn-guardar-excl");
+            if (btnPost) btnPost.disabled = false;
+        }
+    };
 
     async function abrirModalDetalleOrden(soId) {
         const modal = document.getElementById("modal-detalle-orden");
@@ -2352,6 +2552,7 @@ document.addEventListener("DOMContentLoaded", () => {
         modal.style.display = "flex";
         _detalleOrdenData = null;
         _renderDetalleOrdenResumen(ventasData.find(it => it.so_id === soId));
+        _renderDetalleOrdenDescuentos(soId, null);
 
         try {
             const res = await fetch(`/api/ventas/${encodeURIComponent(soId)}/detalle`);
@@ -2368,9 +2569,9 @@ document.addEventListener("DOMContentLoaded", () => {
                 teorico_usd: data.teorico_usd,
             };
             subtitulo.innerHTML = `${data.cliente_nombre || ''} — Lista nacimiento: ${data.lista_nacimiento_label || '—'}`
-                + (data.ajustes_descuento && data.ajustes_descuento.puede_editar && typeof window.abrirModalAjustesDescuentos === "function"
-                    ? ` <button type="button" class="btn-secondary" style="margin-left:8px; padding:3px 10px; font-size:0.78rem; background:#ede9fe; color:#5b21b6; border-color:#c4b5fd;" onclick="abrirModalAjustesDescuentos('${soId}')">✏️ Ajustar Descuentos (${data.ajustes_descuento.count_excluidos || 0} excl. / ${data.ajustes_descuento.count_especiales || 0} esp.)</button>`
-                    : '');
+                + (data.odoo_order_id ? ` · <strong>Odoo ID #${data.odoo_order_id}</strong>` : '')
+                + (data.odoo_url ? ` <a href="${data.odoo_url}" target="_blank" rel="noopener" style="color:#0284c7;">Abrir en Odoo ↗</a>` : '');
+            _renderDetalleOrdenDescuentos(soId, data.ajustes_descuento || null);
             if (modoSelect) modoSelect.value = "real_orden";
             _renderDetalleOrdenModo("real_orden");
         } catch (err) {
@@ -2385,6 +2586,7 @@ document.addEventListener("DOMContentLoaded", () => {
         if (modal) modal.style.display = "none";
         _detalleOrdenData = null;
         _renderDetalleOrdenResumen(null);
+        _renderDetalleOrdenDescuentos("", null);
     }
 
     window.loadVentas = loadVentas;
@@ -2540,6 +2742,7 @@ document.addEventListener("DOMContentLoaded", () => {
             loadProductoPromo,
             loadDiferencial,
             loadDiasCredito,
+            loadParametrosClasificacionIndustrial,
             loadVendedores,
             loadClasificacionClientes,
             loadTasas,
@@ -3017,6 +3220,76 @@ document.addEventListener("DOMContentLoaded", () => {
         }
     }
     window.loadClasificacionClientes = loadClasificacionClientes;
+
+    async function loadParametrosClasificacionIndustrial() {
+        const card = document.getElementById("clasificacion-industrial-params-card");
+        if (!card) return;
+        try {
+            const res = await fetch("/api/config/clasificacion-industrial-parametros");
+            if (!res.ok) return;
+            const d = await res.json();
+            const selMin = document.getElementById("cfg-ind-criterios-minimos");
+            const inpUmb = document.getElementById("cfg-ind-umbral-litros");
+            const cCli = document.getElementById("cfg-ind-usar-cliente");
+            const cVen = document.getElementById("cfg-ind-usar-vendedor");
+            const cLis = document.getElementById("cfg-ind-usar-lista");
+            const cVol = document.getElementById("cfg-ind-usar-volumen");
+            if (selMin && d.criterios_minimos != null) selMin.value = String(d.criterios_minimos);
+            if (inpUmb && d.umbral_litros != null) inpUmb.value = String(d.umbral_litros);
+            if (cCli) cCli.checked = d.usar_cliente !== false;
+            if (cVen) cVen.checked = d.usar_vendedor !== false;
+            if (cLis) cLis.checked = d.usar_lista !== false;
+            if (cVol) cVol.checked = d.usar_volumen !== false;
+            const rs = d.resumen_senales || {};
+            const stCli = document.getElementById("cfg-ind-stat-clientes");
+            const stVen = document.getElementById("cfg-ind-stat-vendedores");
+            const stLis = document.getElementById("cfg-ind-stat-listas");
+            if (stCli) stCli.textContent = `(${rs.clientes_marcados_industrial || 0} marcados)`;
+            if (stVen) stVen.textContent = `(${rs.vendedores_marcados_industrial || 0} marcados)`;
+            if (stLis) stLis.textContent = `(${rs.listas_marcadas_industrial || 0} listas)`;
+        } catch (err) {
+            console.error("Error cargando parámetros de clasificación industrial:", err);
+        }
+    }
+    window.loadParametrosClasificacionIndustrial = loadParametrosClasificacionIndustrial;
+
+    window.guardarParametrosClasificacionIndustrial = async function() {
+        const msg = document.getElementById("cfg-ind-params-msg");
+        const selMin = document.getElementById("cfg-ind-criterios-minimos");
+        const inpUmb = document.getElementById("cfg-ind-umbral-litros");
+        const cCli = document.getElementById("cfg-ind-usar-cliente");
+        const cVen = document.getElementById("cfg-ind-usar-vendedor");
+        const cLis = document.getElementById("cfg-ind-usar-lista");
+        const cVol = document.getElementById("cfg-ind-usar-volumen");
+        if (msg) { msg.textContent = "Guardando..."; msg.style.color = "#475569"; }
+        try {
+            const payload = {
+                criterios_minimos: parseInt(selMin ? selMin.value : "2", 10) || 2,
+                umbral_litros: parseFloat(inpUmb ? inpUmb.value : "18.92") || 18.92,
+                usar_cliente: cCli ? Boolean(cCli.checked) : true,
+                usar_vendedor: cVen ? Boolean(cVen.checked) : true,
+                usar_lista: cLis ? Boolean(cLis.checked) : true,
+                usar_volumen: cVol ? Boolean(cVol.checked) : true,
+            };
+            const res = await fetch("/api/config/clasificacion-industrial-parametros", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(data.detail || ("HTTP " + res.status));
+            if (msg) {
+                msg.textContent = "✓ Parámetros guardados. Recalcula el motor para aplicarlos a toda la cartera.";
+                msg.style.color = "#059669";
+            }
+            loadParametrosClasificacionIndustrial();
+        } catch (err) {
+            if (msg) {
+                msg.textContent = "✕ " + (err.message || "No se pudo guardar");
+                msg.style.color = "#dc2626";
+            }
+        }
+    };
 
     async function loadFeriados() {
         try {
@@ -5381,6 +5654,7 @@ document.addEventListener("DOMContentLoaded", () => {
                     const aceptables = o.visibles.flatMap(h => h.aceptar || []).filter(a => a && a.discrepancia_id);
                     const tieneNC = o.visibles.some(h => h.codigo === 'NC');
                     const acciones = [
+                        `<button class="btn btn-secondary" onclick="abrirModalDetalleOrden('${audEsc(o.so_id)}')" title="Abrir Detalle de Orden para ver o marcar qué descuentos aplican" style="padding:0.25rem 0.6rem; font-size:0.75rem;">👁 Ver Orden</button>`,
                         aceptables.length ? `<button class="btn btn-secondary" onclick="aceptarHallazgos('${encodeURIComponent(JSON.stringify(aceptables.map(audPayloadAceptar)))}')" style="padding:0.25rem 0.6rem; font-size:0.75rem;">Aceptar${aceptables.length > 1 ? ' (' + aceptables.length + ')' : ''}</button>` : '',
                         tieneNC ? `<button class="btn btn-secondary" onclick="decisionComercial('${audEsc(o.so_id)}')" title="Documenta que la NC difiere del motor a propósito" style="padding:0.25rem 0.6rem; font-size:0.75rem;">Decisión comercial</button>` : '',
                     ].filter(Boolean).join(' ');
@@ -5874,7 +6148,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
     window.btnDetalleReglas = function(item) {
         const det = item && item.descuentos_detalle ? item.descuentos_detalle : [];
-        if (!det.length) return '<span style="opacity:.5;font-size:.75rem">sin reglas</span>';
+        const btnOrden = item && item.so_id
+            ? `<button class="btn btn-secondary" onclick="abrirModalDetalleOrden('${item.so_id}')" style="padding:0.25rem 0.55rem;font-size:0.75rem;margin-left:0.25rem;" title="Abrir Detalle de Orden para seleccionar individualmente qué descuentos aplican">👁 Detalle Orden</button>`
+            : '';
+        if (!det.length) return `<span style="opacity:.5;font-size:.75rem">sin reglas</span>${btnOrden}`;
         const payload = encodeURIComponent(JSON.stringify(det));
         const sugerido = (item.nc_subtotal !== undefined && item.nc_subtotal !== null)
             ? item.nc_subtotal
@@ -5883,20 +6160,11 @@ document.addEventListener("DOMContentLoaded", () => {
             sugerido: (typeof sugerido === "number") ? sugerido : null,
             motivo: item.nc_motivo || null,
         }));
-        const btnAj = `<button class="btn btn-secondary" onclick="window.abrirModalAjustesDescuentos && window.abrirModalAjustesDescuentos('${item.so_id}')" style="padding:0.25rem 0.55rem;font-size:0.75rem;margin-left:0.25rem;" title="Marcar individualmente qué descuento sugerido NO fue otorgado por el vendedor">⚙️ Por regla</button>`;
-        return `<button class="btn btn-secondary" onclick="verDetalleReglas('${item.so_id}', '${payload}', '${ctx}')" style="padding:0.25rem 0.6rem;font-size:0.75rem;" title="Ver de qué reglas viene el descuento total que calculó el motor">Detalle</button>${btnAj}`;
+        return `<button class="btn btn-secondary" onclick="verDetalleReglas('${item.so_id}', '${payload}', '${ctx}')" style="padding:0.25rem 0.6rem;font-size:0.75rem;" title="Ver de qué reglas viene el descuento total que calculó el motor">Reglas</button>${btnOrden}`;
     };
 
-    window.btnDescuentoNoOtorgado = function(item, recargar) {
-        if (!item || !item.so_id) return '';
-        const btnIndiv = `<button class="btn btn-secondary" onclick="window.abrirModalAjustesDescuentos && window.abrirModalAjustesDescuentos('${item.so_id}')" style="padding:0.25rem 0.55rem;font-size:0.74rem;margin-right:0.25rem;" title="Quitar o restaurar descuentos sugeridos uno por uno (sin borrar los demás de la orden)">⚙️ Por regla</button>`;
-        if (item.descuento_no_otorgado) {
-            const quien = (item.descuento_no_otorgado_por || '').replace(/"/g, '&quot;');
-            const motivo = (item.descuento_no_otorgado_motivo || '').replace(/"/g, '&quot;');
-            return `${btnIndiv}<span class="state-badge" style="background:#fef2f2;color:#991b1b;font-weight:600;" title="Marcada por ${quien}. Motivo: ${motivo || 'sin motivo'}">Sin descuento</span>
-                <button class="btn btn-secondary" onclick="marcarDescuentoNoOtorgado('${item.so_id}', false, '${recargar}')" style="padding:0.2rem 0.5rem;font-size:0.7rem;margin-left:0.3rem;">Reactivar</button>`;
-        }
-        return `${btnIndiv}<button class="btn btn-secondary" onclick="marcarDescuentoNoOtorgado('${item.so_id}', true, '${recargar}')" style="padding:0.25rem 0.6rem;font-size:0.75rem;" title="Anula todos los descuentos de la orden">No otorgó ninguno</button>`;
+    window.btnDescuentoNoOtorgado = function() {
+        return '';
     };
 
     window.marcarDescuentoNoOtorgado = async function(soId, noOtorgado, recargar) {
