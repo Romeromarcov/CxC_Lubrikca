@@ -1341,9 +1341,17 @@ class OdooXmlRpcReader(OdooReader):
         except Exception as e_reembolso:
             logger.warning("Error detectando reembolsos embebidos en pagos: %s", e_reembolso)
             reembolsos = {}
+        pagos_validos: list[dict[str, Any]] = []
         for r in recs:
             pid = _m2o_id(r.get("partner_id"))
-            r["vendedor_email"] = vendedores.get(int(pid), "") if pid else ""
+            if not pid:
+                logger.warning(
+                    "Pago %s (%s) sin partner_id en Odoo -- omitido del espejo CxC.",
+                    r.get("id"),
+                    r.get("name"),
+                )
+                continue
+            r["vendedor_email"] = vendedores.get(int(pid), "")
             move_id_r = int(_m2o_id(r["move_id"])) if r.get("move_id") else None
             reembolso = reembolsos.get(move_id_r, Decimal("0")) if move_id_r else Decimal("0")
             if reembolso > 0:
@@ -1357,7 +1365,8 @@ class OdooXmlRpcReader(OdooReader):
                     monto_neto,
                 )
                 r["amount"] = monto_neto
-        return [map_pago(r) for r in recs]
+            pagos_validos.append(r)
+        return [map_pago(r) for r in pagos_validos]
 
     def pagos_por_id(self, pago_ids: list[str]) -> list[Pago]:
         """Los pagos indicados, sin pasar por la ventana delta.
@@ -1391,10 +1400,19 @@ class OdooXmlRpcReader(OdooReader):
             campos_pago,
         )
         vendedores = self._vendedor_por_partner(_ids_of(recs, "partner_id"))
+        pagos_validos: list[dict[str, Any]] = []
         for r in recs:
             pid = _m2o_id(r.get("partner_id"))
-            r["vendedor_email"] = vendedores.get(int(pid), "") if pid else ""
-        return [map_pago(r) for r in recs]
+            if not pid:
+                logger.warning(
+                    "Pago %s (%s) sin partner_id en Odoo -- omitido del espejo CxC.",
+                    r.get("id"),
+                    r.get("name"),
+                )
+                continue
+            r["vendedor_email"] = vendedores.get(int(pid), "")
+            pagos_validos.append(r)
+        return [map_pago(r) for r in pagos_validos]
 
     def changed_pagos_proveedores(self, since: datetime | None) -> list[dict[str, Any]]:
         """Pagos salientes a proveedores (``account.payment`` ``outbound`` confirmados)."""
