@@ -601,6 +601,49 @@ def test_changed_pagos_reembolso_total_no_baja_de_cero() -> None:
     assert p.monto == Decimal("0")
 
 
+def test_changed_pagos_y_pagos_por_id_omiten_pagos_sin_partner() -> None:
+    fake = FakeExecute(
+        {
+            "pagos": [
+                {
+                    "id": 3083,
+                    "name": "PUSD1/2026/01157",
+                    "partner_id": False,
+                    "amount": 90.0,
+                    "currency_id": [1, "USD"],
+                    "journal_id": [29, "Zelle"],
+                    "date": "2026-11-30",
+                    "move_id": [9001, "PAY/3083"],
+                },
+                {
+                    "id": 3075,
+                    "name": "PUSD1/2026/01156",
+                    "partner_id": [353, "Cliente Valido"],
+                    "amount": 800.0,
+                    "currency_id": [1, "USD"],
+                    "journal_id": [29, "Zelle"],
+                    "date": "2026-11-27",
+                    "move_id": [9002, "PAY/3075"],
+                },
+            ],
+            "partners_read": [{"id": 353, "user_id": False}],
+            "users": [],
+            "move_lines": [],
+            "accounts": [],
+        }
+    )
+    def fake_con_read(model: str, method: str, args: list[Any], kwargs: dict[str, Any]) -> Any:
+        if model == "account.payment" and method == "read":
+            return fake.data["pagos"]
+        return fake(model, method, args, kwargs)
+
+    reader = OdooXmlRpcReader(_config(), execute=fake_con_read)
+    pagos = reader.changed_pagos(None)
+    assert [p.pago_id for p in pagos] == ["3075"]
+    por_id = reader.pagos_por_id(["3083", "3075"])
+    assert [p.pago_id for p in por_id] == ["3075"]
+
+
 def test_changed_ordenes_vacio_no_falla() -> None:
     reader = OdooXmlRpcReader(_config(), execute=FakeExecute({}))
     assert reader.changed_ordenes(None) == []
