@@ -246,14 +246,27 @@ def obtener_catalogo_descuentos(
         moneda_lbl = (
             "cualquier moneda" if r_pp.monedas_aplicables in ("*", "") else r_pp.monedas_aplicables
         )
+        etq_pp = (getattr(r_pp, "etiqueta", "") or "").strip()
+        if not etq_pp:
+            etq_pp = "Contado" if r_pp.ventana_pago_tipo == "entrega" else "Pronto Pago"
         titulo = (
             r_pp.descripcion.strip()
             if r_pp.descripcion and r_pp.descripcion.strip()
-            else f"Pronto Pago {pct}% ({r_pp.marca} · {r_pp.categoria})"
+            else f"{etq_pp} {pct}% ({r_pp.marca} · {r_pp.categoria})"
+        )
+        tipo_dias_lbl = (
+            "hábil(es)"
+            if getattr(r_pp, "ventana_dias_tipo", "calendario") == "habiles"
+            else "continuo(s)"
+        )
+        req_100_lbl = (
+            " (100% neto + IVA)"
+            if getattr(r_pp, "pago_previo_moneda", "") == "total_neto_iva"
+            else ""
         )
         cond = (
-            f"Pago en {moneda_lbl} dentro de {r_pp.ventana_pago_dias} día(s) hábil(es) "
-            f"desde {r_pp.ventana_pago_tipo}"
+            f"Pago{req_100_lbl} en {moneda_lbl} dentro de {r_pp.ventana_pago_dias} día(s) "
+            f"{tipo_dias_lbl} desde {r_pp.ventana_pago_tipo}"
         )
         aplica_lista = not lista_ref or (
             _match_lista(r_pp.listas_aplicables, lista_ref, valid_ves, valid_usd)
@@ -374,6 +387,11 @@ def obtener_catalogo_descuentos(
             _match_lista(r_rec.listas_aplicables, lista_ref, valid_ves, valid_usd)
             and not _excluida_por_lista(r_rec.listas_excluidas, lista_ref, valid_ves, valid_usd)
         )
+        post_pago_txt = (
+            f" y nueva orden <= {r_rec.dias_max_post_pago}d post-pago"
+            if getattr(r_rec, "dias_max_post_pago", 0) > 0
+            else ""
+        )
         catalogo_out.append(
             {
                 "codigo": r_rec.regla_id,
@@ -387,7 +405,7 @@ def obtener_catalogo_descuentos(
                 "condicion": (
                     f"{r_rec.min_unidades:g}{max_txt} {r_rec.unidad_medida} · "
                     f"Orden anterior pagada dentro de {r_rec.ventana_pago_tipo} "
-                    f"+ {r_rec.ventana_pago_dias}d"
+                    f"+ {r_rec.ventana_pago_dias}d{post_pago_txt}"
                 ),
                 "aplica_lista_actual": aplica_lista,
             }
@@ -1065,7 +1083,16 @@ def evaluar_descuentos_cotizacion(
                     f"(cotizado calificable: {cant_calif:g})."
                 )
             if not es_obsequio:
-                base_calc = subtotal_lista if not r_pr.categorias_descuento else sub_match
+                if r_pr.categorias_descuento:
+                    _, sub_desc = _medir_lineas(
+                        lineas,
+                        marca_regla=r_pr.marca,
+                        cat_regla=r_pr.categorias_descuento,
+                        unidad=r_pr.unidad_medida,
+                    )
+                    base_calc = sub_desc
+                else:
+                    base_calc = sub_match if r_pr.marca != "*" else subtotal_lista
                 if sub_match <= Decimal("0") and r_pr.marca != "*":
                     motivos_fallo.append(
                         f"Ningún producto cotizado califica para marca «{r_pr.marca}»."

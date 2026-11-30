@@ -2969,171 +2969,161 @@
                     </div>
                 </section>
 
-                <!-- PANEL MASTER: MATRIZ CONSOLIDADA DE REGLAS DE DESCUENTO (MOTOR CXC) -->
-                <!-- FORMULARIO ÚNICO DE REGLAS (paso 4 del plan de unificación).
-                     Reemplaza a los seis formularios por tabla, que ofrecían
-                     cada uno solo su propio subconjunto de campos: no se podía
-                     armar un descuento por producto con ventana de pago, aunque
-                     el motor lo soporta. Los 37 campos son un núcleo común más
-                     un bloque corto por tipo -- el desplegable decide cuál. -->
-                <section class="card" id="regla-unificada-panel" style="border-left:5px solid #1f6f5c;">
-                    <div class="panel-header" style="margin-bottom:1rem;">
-                        <h2>Nueva regla de descuento</h2>
-                        <p>Un solo formulario para los seis tipos. Elige el tipo y aparecen
-                           sus campos propios; lo de arriba vale para todas.</p>
+                <!-- PANEL MASTER: FORMULARIO MAESTRO DE REGLAS DEL MOTOR CXC (7 DIMENSIONES) -->
+                <section class="config-card card" data-subpage="descuentos" id="regla-unificada-panel" style="grid-column: 1 / span 2; border-left: 5px solid #1f6f5c;">
+                    <div class="panel-header" style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:10px; margin-bottom:1rem;">
+                        <div>
+                            <h2 id="ru-panel-titulo">⚙️ Constructor Maestro de Reglas de Descuento y Crédito</h2>
+                            <p>Parametriza cualquier regla comercial al detalle: identidad, alcance de catálogo, tramos (cajas, pailas, litros, USD o paletas), listas/monedas, ventanas temporales, fórmula del beneficio y filtros de cartera.</p>
+                        </div>
+                        <button type="button" id="ru-btn-cancelar-edicion" class="btn btn-secondary" onclick="window.limpiarFormularioReglaUnificada()" style="display:none; padding:0.45rem 0.9rem; font-size:0.82rem;">✖ Cancelar edición</button>
                     </div>
                     <form id="form-regla-unificada" onsubmit="return false;">
 
-                        <div class="form-group">
-                            <label>Tipo de regla</label>
-                            <select id="ru-tipo" onchange="cambiarTipoRegla()">
-                                <option value="contado">Pronto pago (contado)</option>
-                                <option value="volumen">Volumen / fidelidad</option>
-                                <option value="recompra">Recompra</option>
-                                <option value="producto">Descuento por producto</option>
-                                <option value="promocion">Promoción / primera compra</option>
-                                <option value="diferencial">Diferencial cambiario</option>
-                                <option value="credito">Días de crédito</option>
-                            </select>
-                        </div>
-
-                        <h3 style="margin:1.2rem 0 .5rem; font-size:.95rem;">Identidad y alcance</h3>
+                        <!-- 1. TIPO E IDENTIDAD -->
                         <div class="form-group-row">
-                            <div class="form-group" style="flex:2">
-                                <label>Descripción</label>
-                                <input type="text" id="ru-descripcion" placeholder="Ej: 8% contado Global Oil caja">
-                            </div>
-                            <div class="form-group" style="flex:1">
-                                <label>Id (vacío = nueva)</label>
-                                <input type="text" id="ru-regla-id" placeholder="automático">
-                            </div>
-                        </div>
-                        <!-- Marca, categoría y presentación NO son texto libre: salen
-                             de Odoo, igual que en los formularios por tipo. Un campo
-                             libre acá invita a escribir "Sinoco" donde el catálogo dice
-                             "SINOCO" y la regla no matchea nunca. La cascada
-                             madre -> subcategoría -> presentación es la misma que ya
-                             usan Pronto Pago y las demás. -->
-                        <div class="form-group-row">
-                            <div class="form-group" style="flex:1">
-                                <label>Marcas</label>
-                                <div class="m2m-ru-marca-box" style="display:flex; gap:10px; flex-wrap:wrap; margin-top:4px;">
-                                    <label><input type="checkbox" class="m2m-ru-marca" value="*" checked> Todas (*)</label>
-                                </div>
-                            </div>
-                            <div class="form-group" style="flex:1">
-                                <label>Unidad del tramo</label>
-                                <select id="ru-unidad">
-                                    <option value="UNIDADES">Unidades / cajas</option>
-                                    <option value="LITROS">Litros</option>
+                            <div class="form-group" style="flex:1.4">
+                                <label>Familia / Tipo de regla</label>
+                                <select id="ru-tipo" onchange="cambiarTipoRegla()">
+                                    <option value="contado">Contado / Pronto Pago</option>
+                                    <option value="volumen">Volumen / Fidelidad</option>
+                                    <option value="recompra">Recompra / Recurrencia</option>
+                                    <option value="promocion">Promoción / Primera Compra (Obsequio o %)</option>
+                                    <option value="producto">Promoción por Producto / SKU</option>
+                                    <option value="diferencial">Diferencial Cambiario</option>
+                                    <option value="credito">Días de Crédito Máximo por Volumen</option>
+                                    <option value="exclusion">Exclusión Mutua entre Componentes</option>
                                 </select>
                             </div>
+                            <div class="form-group ru-bloque" data-tipos="contado volumen recompra promocion producto diferencial" style="flex:1">
+                                <label>Etiqueta comercial <small style="font-weight:400;opacity:.7">(ej. Contado, Pronto Pago)</small></label>
+                                <input type="text" id="ru-etiqueta" placeholder="Ej: Contado">
+                            </div>
+                            <div class="form-group ru-bloque" data-tipos="contado volumen recompra promocion producto diferencial credito" style="flex:1">
+                                <label>Código / ID <small style="font-weight:400;opacity:.7">(vacío = automático)</small></label>
+                                <input type="text" id="ru-regla-id" placeholder="Automático">
+                            </div>
                         </div>
-                        <div class="form-group-row">
-                            <div class="form-group" style="flex:1.6">
-                                <label title="La madre filtra qué subcategorías y presentaciones se ofrecen debajo">Categoría madre</label>
-                                <div class="m2m-ru-madre-box" style="display:flex; gap:10px; flex-wrap:wrap; margin-top:4px;">
-                                    <label><input type="checkbox" class="m2m-ru-madre" value="Comercial"> Comercial</label>
-                                    <label><input type="checkbox" class="m2m-ru-madre" value="Industrial"> Industrial</label>
-                                    <label><input type="checkbox" class="m2m-ru-madre" value="*"> Todas (*)</label>
+
+                        <div class="ru-bloque" data-tipos="contado volumen recompra promocion producto diferencial credito">
+                            <div class="form-group-row">
+                                <div class="form-group" style="flex:2">
+                                    <label>Descripción comercial legible</label>
+                                    <input type="text" id="ru-descripcion" placeholder="Ej: 8% Contado USD Global Oil Caja (entrega + 3 días)">
                                 </div>
-                                <label style="display:block; margin-top:8px;" title="Solo las subcategorías reales de Odoo dentro de la madre elegida">Subcategoría</label>
-                                <div class="m2m-ru-sub-box" style="display:flex; gap:10px; flex-wrap:wrap; margin-top:4px; min-height:20px;">
-                                    <small style="color:var(--text-muted)">Elige una categoría madre para ver sus subcategorías.</small>
+                                <div class="form-group" style="flex:0.8">
+                                    <label>Vigente desde</label>
+                                    <input type="date" id="ru-desde">
                                 </div>
-                                <label style="display:block; margin-top:8px;" title="Envase real (1X6, Tambor, Paila) -- hay reglas que aplican por presentación, no por categoría">Presentación</label>
-                                <div class="m2m-ru-pres-box" style="display:flex; gap:10px; flex-wrap:wrap; margin-top:4px; min-height:20px;">
-                                    <small style="color:var(--text-muted)">Elige una categoría madre para ver sus presentaciones.</small>
+                                <div class="form-group" style="flex:0.8">
+                                    <label>Hasta <small style="font-weight:400;opacity:.7">(vacío = indef.)</small></label>
+                                    <input type="date" id="ru-hasta">
+                                </div>
+                                <div class="form-group" style="flex:0.5; display:flex; flex-direction:column; justify-content:center;">
+                                    <label>Estado</label>
+                                    <label style="display:inline-flex; align-items:center; gap:6px; font-weight:600; margin-top:4px;">
+                                        <input type="checkbox" id="ru-activo" checked> Activa
+                                    </label>
                                 </div>
                             </div>
                         </div>
-                        <div class="form-group-row">
-                            <div class="form-group" style="flex:1">
-                                <label>Vigente desde</label>
-                                <input type="date" id="ru-desde">
-                            </div>
-                            <div class="form-group" style="flex:1">
-                                <label>Hasta <small style="font-weight:400;opacity:.7">(vacío = sin fin)</small></label>
-                                <input type="date" id="ru-hasta">
-                            </div>
-                            <div class="form-group" style="flex:1">
-                                <label>Activa</label>
-                                <input type="checkbox" id="ru-activo" checked>
-                            </div>
-                        </div>
 
-                        <h3 style="margin:1.2rem 0 .5rem; font-size:.95rem;">A quién aplica</h3>
-                        <div class="form-group-row">
-                            <div class="form-group" style="flex:1">
-                                <label>Listas permitidas</label>
-                                <select id="ru-listas">
-                                    <option value="*">Todas</option>
-                                    <option value="LISTAS_VES">Solo listas VES</option>
-                                    <option value="LISTAS_USD">Solo listas USD</option>
-                                </select>
-                            </div>
-                            <div class="form-group" style="flex:1">
-                                <label>Nunca aplicar a <small style="font-weight:400;opacity:.7">(gana sobre lo anterior)</small></label>
-                                <select id="ru-listas-excluidas">
-                                    <option value="">— no excluir —</option>
-                                    <option value="LISTAS_USD">Órdenes nacidas en lista USD</option>
-                                    <option value="LISTAS_VES">Órdenes nacidas en lista VES</option>
-                                </select>
-                            </div>
-                            <div class="form-group" style="flex:1">
-                                <label>Nunca si el pago fue en</label>
-                                <select id="ru-monedas-excluidas">
-                                    <option value="">— ninguna —</option>
-                                    <option value="USD">USD</option>
-                                    <option value="VES">VES</option>
-                                </select>
-                            </div>
-                        </div>
-                        <div class="form-group-row">
-                            <div class="form-group" style="flex:1">
-                                <label>Ventana de pago</label>
-                                <select id="ru-ventana-tipo">
-                                    <option value="no_aplica">No aplica</option>
-                                    <option value="entrega">Desde la entrega</option>
-                                    <option value="emision">Desde la emisión</option>
-                                    <option value="vencimiento">Desde el vencimiento</option>
-                                </select>
-                            </div>
-                            <div class="form-group" style="flex:1">
-                                <label>Días de margen</label>
-                                <input type="number" id="ru-ventana-dias" value="0" min="0">
-                            </div>
-                            <div class="form-group" style="flex:1">
-                                <label>Frecuencia</label>
-                                <select id="ru-frecuencia">
-                                    <option value="recurrente">Recurrente</option>
-                                    <option value="una_vez">Una sola vez por cliente</option>
-                                </select>
-                            </div>
-                            <div class="form-group" style="flex:1">
-                                <label>Requiere pago previo</label>
-                                <input type="checkbox" id="ru-pago-previo">
-                            </div>
-                        </div>
-
-                        <h3 style="margin:1.2rem 0 .5rem; font-size:.95rem;">El beneficio</h3>
-
-                        <div class="ru-bloque" data-tipos="contado volumen recompra producto">
-                            <div class="form-group" style="max-width:220px">
-                                <label>Porcentaje <small style="font-weight:400;opacity:.7">(0.08 = 8 %)</small></label>
-                                <input type="number" id="ru-porcentaje" step="0.0001" value="0.05">
-                            </div>
-                        </div>
-
-                        <div class="ru-bloque" data-tipos="volumen recompra credito producto">
+                        <!-- EXCLUSIÓN MUTUA -->
+                        <div class="ru-bloque" data-tipos="exclusion" style="display:none; background:#f8fafc; border:1px solid #cbd5e1; border-radius:8px; padding:1rem; margin:0.75rem 0;">
+                            <h3 style="margin:0 0 0.6rem; font-size:0.95rem;">🚫 Configuración de Exclusión Mutua</h3>
                             <div class="form-group-row">
                                 <div class="form-group" style="flex:1">
-                                    <label>Desde (mínimo)</label>
-                                    <input type="number" id="ru-min" step="0.0001" value="0">
+                                    <label>Componente A</label>
+                                    <select id="ru-excl-a">
+                                        <option value="volumen">Volumen</option>
+                                        <option value="primera_compra">Primera Compra / Obsequio</option>
+                                        <option value="recurrencia">Recompra / Recurrencia</option>
+                                        <option value="contado">Contado / Pronto Pago (USD)</option>
+                                        <option value="contado_ves">Contado / Pronto Pago en VES (BCV)</option>
+                                        <option value="bcv_completo">Diferencial Cambiario</option>
+                                        <option value="producto">Promoción por Producto</option>
+                                    </select>
                                 </div>
                                 <div class="form-group" style="flex:1">
-                                    <label>Hasta (máximo)</label>
-                                    <input type="number" id="ru-max" step="0.0001" value="999999">
+                                    <label>Componente B</label>
+                                    <select id="ru-excl-b">
+                                        <option value="recurrencia">Recompra / Recurrencia</option>
+                                        <option value="volumen">Volumen</option>
+                                        <option value="primera_compra">Primera Compra / Obsequio</option>
+                                        <option value="bcv_completo">Diferencial Cambiario</option>
+                                        <option value="contado_ves">Contado / Pronto Pago en VES (BCV)</option>
+                                        <option value="contado">Contado / Pronto Pago (USD)</option>
+                                        <option value="producto">Promoción por Producto</option>
+                                    </select>
+                                </div>
+                                <div class="form-group" style="flex:1.2">
+                                    <label>Regla de resolución al competir</label>
+                                    <select id="ru-excl-modo">
+                                        <option value="mayor_monto">Gana el de mayor beneficio en USD</option>
+                                        <option value="gana_a">Prevalece siempre el Componente A</option>
+                                        <option value="gana_b">Prevalece siempre el Componente B</option>
+                                        <option value="reevaluar_usd">Reevaluar ruta en USD (Contado VES ↔ Diferencial)</option>
+                                    </select>
+                                </div>
+                                <div class="form-group" style="flex:0.5; display:flex; flex-direction:column; justify-content:center;">
+                                    <label>Estado</label>
+                                    <label style="display:inline-flex; align-items:center; gap:6px; font-weight:600; margin-top:4px;">
+                                        <input type="checkbox" id="ru-excl-activo" checked> Activa
+                                    </label>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- 2. ALCANCE DE CATÁLOGO -->
+                        <div class="ru-bloque" data-tipos="contado volumen recompra promocion producto diferencial">
+                            <h3 style="margin:1.1rem 0 .45rem; font-size:.95rem; color:#0f172a;">📦 1. Alcance de Catálogo (Marca, Categoría y Envase)</h3>
+                            <div class="form-group-row">
+                                <div class="form-group" style="flex:1">
+                                    <label>Marcas aplicables</label>
+                                    <div class="m2m-ru-marca-box" style="display:flex; gap:10px; flex-wrap:wrap; margin-top:4px;">
+                                        <label><input type="checkbox" class="m2m-ru-marca" value="*" checked> Todas (*)</label>
+                                    </div>
+                                </div>
+                                <div class="form-group" style="flex:1.5">
+                                    <label title="La madre filtra qué subcategorías y presentaciones reales de Odoo se muestran abajo">Categoría madre</label>
+                                    <div class="m2m-ru-madre-box" style="display:flex; gap:10px; flex-wrap:wrap; margin-top:4px;">
+                                        <label><input type="checkbox" class="m2m-ru-madre" value="Comercial"> Comercial</label>
+                                        <label><input type="checkbox" class="m2m-ru-madre" value="Industrial"> Industrial</label>
+                                        <label><input type="checkbox" class="m2m-ru-madre" value="*" checked> Todas (*)</label>
+                                    </div>
+                                    <label style="display:block; margin-top:6px;">Subcategoría (Odoo)</label>
+                                    <div class="m2m-ru-sub-box" style="display:flex; gap:10px; flex-wrap:wrap; margin-top:3px; min-height:20px;">
+                                        <small style="color:var(--text-muted)">Elige una categoría madre para ver sus subcategorías.</small>
+                                    </div>
+                                    <label style="display:block; margin-top:6px;">Presentación / Envase (Caja, Paila, Tambor, 1X12...)</label>
+                                    <div class="m2m-ru-pres-box" style="display:flex; gap:10px; flex-wrap:wrap; margin-top:3px; min-height:20px;">
+                                        <small style="color:var(--text-muted)">Elige una categoría madre para ver sus presentaciones.</small>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- 3. TRAMOS Y EVALUACIÓN MULTI-ORDEN -->
+                        <div class="ru-bloque" data-tipos="contado volumen recompra promocion producto credito">
+                            <h3 style="margin:1.1rem 0 .45rem; font-size:.95rem; color:#0f172a;">📏 2. Tramo y Horizonte de Evaluación</h3>
+                            <div class="form-group-row">
+                                <div class="form-group" style="flex:1">
+                                    <label>Unidad de medición del tramo</label>
+                                    <select id="ru-unidad">
+                                        <option value="UNIDADES">Unidades / Cajas</option>
+                                        <option value="PAILAS">Pailas (unidades)</option>
+                                        <option value="LITROS">Litros totales (según ficha Odoo)</option>
+                                        <option value="USD">Monto USD (lista USD sin IVA)</option>
+                                        <option value="PALETAS">Paletas (según empaque Odoo)</option>
+                                    </select>
+                                </div>
+                                <div class="form-group ru-bloque" data-tipos="contado volumen recompra producto credito" style="flex:1">
+                                    <label>Desde (mínimo inclusive)</label>
+                                    <input type="number" id="ru-min" step="0.01" value="0">
+                                </div>
+                                <div class="form-group ru-bloque" data-tipos="contado volumen recompra producto credito" style="flex:1">
+                                    <label>Hasta (máximo inclusive)</label>
+                                    <input type="number" id="ru-max" step="0.01" value="999999">
                                 </div>
                             </div>
                         </div>
@@ -3141,92 +3131,292 @@
                         <div class="ru-bloque" data-tipos="volumen">
                             <div class="form-group-row">
                                 <div class="form-group" style="flex:1">
-                                    <label>Se evalúa</label>
+                                    <label>Horizonte de evaluación</label>
                                     <select id="ru-evaluacion">
-                                        <option value="orden">Por orden</option>
-                                        <option value="acumulado">Acumulado del cliente</option>
+                                        <option value="orden">Por orden individual</option>
+                                        <option value="acumulado">Acumulado móvil (últimos N días)</option>
+                                        <option value="mes_calendario">Mes calendario en curso</option>
+                                    </select>
+                                </div>
+                                <div class="form-group" style="flex:0.8">
+                                    <label>Días ventana acumulada</label>
+                                    <input type="number" id="ru-dias-eval" value="30" min="0">
+                                </div>
+                                <div class="form-group" style="flex:1">
+                                    <label>Órdenes que suman al historial</label>
+                                    <select id="ru-filtro-historial">
+                                        <option value="todas">Todas las órdenes confirmadas</option>
+                                        <option value="facturadas">Solo órdenes facturadas</option>
+                                        <option value="pagadas">Solo órdenes 100% pagadas</option>
                                     </select>
                                 </div>
                                 <div class="form-group" style="flex:1">
-                                    <label>Días de la ventana acumulada</label>
-                                    <input type="number" id="ru-dias-eval" value="30" min="1">
+                                    <label>Desempate en misma línea</label>
+                                    <select id="ru-modo-desempate">
+                                        <option value="mayor_pct">Gana mayor porcentaje (%)</option>
+                                        <option value="especificidad">Gana alcance más específico</option>
+                                    </select>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- 4. LISTAS COMERCIALES, MONEDA Y EXIGENCIA DE PAGO -->
+                        <div class="ru-bloque" data-tipos="contado volumen recompra promocion producto diferencial">
+                            <h3 style="margin:1.1rem 0 .45rem; font-size:.95rem; color:#0f172a;">💱 3. Listas de Precios, Moneda y Exigencia de Pago</h3>
+                            <div class="form-group-row">
+                                <div class="form-group" style="flex:1">
+                                    <label>Listas permitidas</label>
+                                    <select id="ru-listas">
+                                        <option value="*">Todas las listas (*)</option>
+                                        <option value="LISTAS_VES">Solo listas VES (ruta BCV)</option>
+                                        <option value="LISTAS_USD">Solo listas USD (ruta Divisas/Binance)</option>
+                                    </select>
+                                </div>
+                                <div class="form-group" style="flex:1">
+                                    <label>Prohibir explícitamente en</label>
+                                    <select id="ru-listas-excluidas">
+                                        <option value="">— No excluir ninguna —</option>
+                                        <option value="LISTAS_USD">Nunca en órdenes nacidas en lista USD</option>
+                                        <option value="LISTAS_VES">Nunca en órdenes nacidas en lista VES</option>
+                                    </select>
+                                </div>
+                                <div class="form-group" style="flex:0.9">
+                                    <label>Moneda de pago requerida</label>
+                                    <select id="ru-monedas-aplicables">
+                                        <option value="*">Cualquiera (*)</option>
+                                        <option value="USD">USD / Equivalente Binance</option>
+                                        <option value="VES">Solo Bolívares puros (BCV)</option>
+                                    </select>
+                                </div>
+                                <div class="form-group" style="flex:0.9">
+                                    <label>Exclusión por moneda</label>
+                                    <select id="ru-monedas-excluidas">
+                                        <option value="">— Ninguna —</option>
+                                        <option value="USD">Excluir pagos en USD</option>
+                                        <option value="VES">Excluir pagos en VES</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div class="form-group-row">
+                                <div class="form-group" style="flex:1.4">
+                                    <label>Condición de cobro sobre la orden actual</label>
+                                    <select id="ru-cobertura-pago">
+                                        <option value="no_requiere">No requiere abono previo (ej. Volumen, Recompra, 1era Compra)</option>
+                                        <option value="total_neto_iva">Exige 100% pagado del Neto con descuentos + IVA (Contado / Pronto Pago)</option>
+                                        <option value="cualquiera">Con al menos 1 abono vinculado (proyectable en bandeja)</option>
+                                        <option value="usd">Exige cubrir 100% teórico lista USD</option>
+                                        <option value="ves">Exige cubrir 100% teórico lista VES</option>
+                                    </select>
+                                </div>
+                                <div class="form-group" style="flex:1">
+                                    <label>Listas específicas de Odoo <small style="font-weight:400;opacity:.7">(opcional, sobreescribe «Listas permitidas» si marcas alguna)</small></label>
+                                    <input type="text" id="ru-listas-csv" placeholder="Ej: 21,22 (dejar vacío para usar selector general)">
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- 5. VENTANA TEMPORAL Y RECOMPRA -->
+                        <div class="ru-bloque" data-tipos="contado volumen recompra promocion producto">
+                            <h3 style="margin:1.1rem 0 .45rem; font-size:.95rem; color:#0f172a;">⏱️ 4. Ventana Temporal de Pago y Recompra</h3>
+                            <div class="form-group-row">
+                                <div class="form-group" style="flex:1">
+                                    <label>Ancla de la ventana de pago</label>
+                                    <select id="ru-ventana-tipo">
+                                        <option value="no_aplica">Sin límite de ventana</option>
+                                        <option value="entrega">Desde fecha de entrega (Contado)</option>
+                                        <option value="vencimiento">Desde vencimiento del crédito (Pronto Pago / Recompra)</option>
+                                        <option value="emision">Desde fecha de emisión del pedido</option>
+                                    </select>
+                                </div>
+                                <div class="form-group" style="flex:0.8">
+                                    <label>Días de margen / gracia</label>
+                                    <input type="number" id="ru-ventana-dias" value="3" min="0">
+                                </div>
+                                <div class="form-group" style="flex:0.9">
+                                    <label>Tipo de cómputo de días</label>
+                                    <select id="ru-ventana-dias-tipo">
+                                        <option value="calendario">Días continuos (calendario)</option>
+                                        <option value="habiles">Días hábiles (excluye fines de semana y feriados)</option>
+                                    </select>
+                                </div>
+                                <div class="form-group ru-bloque" data-tipos="recompra" style="flex:1.1">
+                                    <label title="Plazo máximo desde que el cliente terminó de pagar su orden anterior para montar la nueva orden">Máx. días post-pago orden anterior</label>
+                                    <input type="number" id="ru-dias-post-pago" value="3" min="0" placeholder="Ej: 3 (0 = sin tope post-pago)">
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- 6. FÓRMULA DEL BENEFICIO -->
+                        <div class="ru-bloque" data-tipos="contado volumen recompra promocion producto diferencial credito">
+                            <h3 style="margin:1.1rem 0 .25rem; font-size:.95rem; color:#0f172a;">💰 5. Beneficio y Base de Cálculo (Subtotal sin IVA)</h3>
+                            <p style="margin:0 0 .55rem; font-size:.8rem; color:#475569;">Todos los descuentos del motor se calculan siempre sobre el <strong>Subtotal antes de IVA</strong> de forma aditiva (sin efecto cascada entre reglas ni sobre el IVA).</p>
+                        </div>
+
+                        <div class="ru-bloque" data-tipos="contado volumen recompra producto">
+                            <div class="form-group-row">
+                                <div class="form-group" style="flex:1">
+                                    <label>Modalidad del beneficio</label>
+                                    <select id="ru-tipo-beneficio" onchange="actualizarVisibilidadBeneficioRU()">
+                                        <option value="descuento">Porcentaje de descuento (%)</option>
+                                        <option value="monto_fijo">Monto fijo en USD ($)</option>
+                                    </select>
+                                </div>
+                                <div class="form-group" id="ru-wrap-porcentaje" style="flex:1">
+                                    <label>Porcentaje (%) <small style="font-weight:400;opacity:.7">(ej. 8 = 8%, 4.52 = 4.52%)</small></label>
+                                    <input type="number" id="ru-porcentaje" step="0.01" min="0" max="100" value="5">
+                                </div>
+                                <div class="form-group" id="ru-wrap-monto-fijo" style="flex:1; display:none;">
+                                    <label>Monto fijo a descontar (USD)</label>
+                                    <input type="number" id="ru-monto-fijo" step="0.01" min="0" value="0">
+                                </div>
+                                <div class="form-group" style="flex:1.2">
+                                    <label>Alcance sobre Subtotal sin IVA</label>
+                                    <select id="ru-aplica-a">
+                                        <option value="linea">Subtotal sin IVA de productos que califican (Estándar)</option>
+                                        <option value="subtotal">Subtotal sin IVA global de toda la orden</option>
+                                    </select>
+                                </div>
+                                <div class="form-group ru-bloque" data-tipos="volumen" style="flex:1">
+                                    <label title="Si difiere de las líneas que suman volumen">Categorías que reciben el %</label>
+                                    <select id="ru-vol-categorias-descuento">
+                                        <option value="">Mismas líneas que califican</option>
+                                        <option value="COMERCIAL">Solo Comercial</option>
+                                        <option value="INDUSTRIAL">Solo Industrial</option>
+                                        <option value="*">Todas las líneas (*)</option>
+                                    </select>
                                 </div>
                             </div>
                         </div>
 
                         <div class="ru-bloque" data-tipos="promocion producto">
                             <div class="form-group-row">
-                                <!-- Selector del catálogo, no texto libre: el motor
-                                     compara contra la referencia interna del producto,
-                                     y un id tipeado a mano deja la regla sin efecto
-                                     sin que nadie se entere. Mismo patrón que ya usa
-                                     la promoción de obsequio. -->
                                 <div class="form-group" style="flex:2">
-                                    <label>Productos de regalo <small style="font-weight:400;opacity:.7">(<span id="ru-productos-count">0</span> seleccionados)</small></label>
-                                    <input type="text" id="ru-productos-buscar" placeholder="Buscar por nombre o referencia..." style="margin-bottom:6px">
-                                    <select id="ru-productos" multiple style="min-height:90px"></select>
+                                    <label>Productos objetivo / obsequio elegibles <small style="font-weight:400;opacity:.7">(<span id="ru-productos-count">0</span> seleccionados)</small></label>
+                                    <input type="text" id="ru-productos-buscar" placeholder="Buscar por nombre o código SKU..." style="margin-bottom:6px">
+                                    <select id="ru-productos" multiple style="min-height:95px"></select>
                                 </div>
-                                <div class="form-group" style="flex:1">
-                                    <label>Tipo de regalo</label>
+                                <div class="form-group ru-bloque" data-tipos="promocion" style="flex:1">
+                                    <label>Tipo de beneficio en promoción</label>
+                                    <select id="ru-promo-tipo-benef" onchange="actualizarVisibilidadBeneficioRU()">
+                                        <option value="producto">Obsequio de producto (NC)</option>
+                                        <option value="porcentaje">Descuento porcentual (%)</option>
+                                        <option value="monto_fijo">Bono monto fijo (USD)</option>
+                                    </select>
+                                    <label style="margin-top:8px;"> Selección entre SKUs de regalo</label>
                                     <select id="ru-regalo">
-                                        <option value="solo_uno">Solo uno</option>
-                                        <option value="conjunto">Conjunto</option>
+                                        <option value="solo_uno">Solo uno (el de mayor valor en la orden)</option>
+                                        <option value="conjunto">Conjunto (1 de cada SKU listado)</option>
                                     </select>
                                 </div>
                             </div>
-                            </div>
+                        </div>
 
                         <div class="ru-bloque" data-tipos="promocion">
                             <div class="form-group-row">
                                 <div class="form-group" style="flex:1">
-                                    <label>Cantidad de regalo</label>
+                                    <label id="ru-lbl-valor-promo">Unidades de regalo / Valor (%)</label>
                                     <input type="number" id="ru-valor" step="0.01" value="1">
                                 </div>
                                 <div class="form-group" style="flex:1">
-                                    <label>Compra mínima</label>
-                                    <input type="number" id="ru-compra-minima" step="0.01" value="0">
+                                    <label>Compra mínima requerida</label>
+                                    <input type="number" id="ru-compra-minima" step="0.01" value="3">
                                 </div>
                                 <div class="form-group" style="flex:1">
-                                    <label>Categorias del descuento
-                                        <span title="Sobre QUE LINEAS se aplica el porcentaje. Vacio = todas. Es distinto del alcance de arriba, que dice que unidades cuentan para la compra minima.">(?)</span>
-                                    </label>
-                                    <select id="ru-categorias-descuento">
-                                        <option value="">Todas las lineas</option>
-                                        <option value="COMERCIAL">Solo Comercial</option>
-                                        <option value="INDUSTRIAL">Solo Industrial</option>
+                                    <label>Escalado del obsequio</label>
+                                    <select id="ru-modo-escalado">
+                                        <option value="fijo">Fijo (ej. 1 obsequio al llegar al mínimo)</option>
+                                        <option value="multiplo">Por múltiplos (ej. 1 por cada N cajas)</option>
+                                    </select>
+                                </div>
+                                <div class="form-group" style="flex:0.9">
+                                    <label>Tope máx. u. regalo <small style="font-weight:400;opacity:.7">(0 = sin tope)</small></label>
+                                    <input type="number" id="ru-tope-regalo" step="1" min="0" value="0">
+                                </div>
+                            </div>
+                            <div class="form-group-row">
+                                <div class="form-group" style="flex:1">
+                                    <label>Ciclo de vida del cliente</label>
+                                    <select id="ru-frecuencia">
+                                        <option value="una_vez">Exclusivo 1era compra del cliente</option>
+                                        <option value="recurrente">Todas las órdenes (1era y recurrentes)</option>
+                                        <option value="solo_recurrentes">Solo clientes recurrentes (2da+ compra)</option>
                                     </select>
                                 </div>
                                 <div class="form-group" style="flex:1">
-                                    <label>Descuento si no alcanza</label>
-                                    <input type="number" id="ru-fallback" step="0.0001" value="0">
+                                    <label>Categorías que suman para el mínimo</label>
+                                    <input type="text" id="ru-categorias-aplica" value="Comercial" placeholder="Comercial, Industrial o *">
+                                </div>
+                                <div class="form-group" style="flex:1">
+                                    <label>Categorías que reciben el %</label>
+                                    <select id="ru-categorias-descuento">
+                                        <option value="Comercial">Solo Comercial</option>
+                                        <option value="">Todas las líneas</option>
+                                        <option value="Industrial">Solo Industrial</option>
+                                    </select>
+                                </div>
+                                <div class="form-group" style="flex:1">
+                                    <label>% respaldo si no lleva SKU regalo <small style="font-weight:400;opacity:.7">(ej. 2 = 2%)</small></label>
+                                    <input type="number" id="ru-fallback" step="0.01" min="0" max="100" value="0">
                                 </div>
                             </div>
                         </div>
 
                         <div class="ru-bloque" data-tipos="diferencial">
                             <div class="form-group-row">
-                                <div class="form-group" style="flex:1">
-                                    <label>Tipo</label>
+                                <div class="form-group" style="flex:1.4">
+                                    <label>Fórmula de Diferencial Cambiario</label>
                                     <select id="ru-tipo-dif">
-                                        <option value="fijo_35_ves_usd">Diferencial (cierra la brecha hasta lo pagado)</option>
+                                        <option value="fijo_35_ves_usd">Proporcional unificada con tope % (brecha BCV ↔ Binance)</option>
+                                        <option value="equiparar_binance">Equiparar tasa Binance (misma fórmula proporcional)</option>
                                     </select>
                                 </div>
                                 <div class="form-group" style="flex:1">
-                                    <label>Tope máximo <small style="font-weight:400;opacity:.7">(0.35 = 35 %)</small></label>
-                                    <input type="number" id="ru-tope" step="0.0001" value="0.35">
+                                    <label>Tope máximo (%) <small style="font-weight:400;opacity:.7">(ej. 35 = 35%)</small></label>
+                                    <input type="number" id="ru-tope" step="0.01" min="0" max="100" value="35">
                                 </div>
                             </div>
                         </div>
 
                         <div class="ru-bloque" data-tipos="credito">
-                            <div class="form-group" style="max-width:220px">
-                                <label>Días de crédito máximos</label>
+                            <div class="form-group" style="max-width:260px">
+                                <label>Días de crédito máximos permitidos</label>
                                 <input type="number" id="ru-dias-credito" value="30" min="0">
                             </div>
                         </div>
 
-                        <div style="margin-top:1.2rem; display:flex; gap:.6rem; align-items:center;">
-                            <button class="btn btn-primary" onclick="guardarReglaUnificada()">Guardar regla</button>
+                        <!-- 7. CONDICIONES AVANZADAS DE CARTERA, SEGMENTO Y TOPES -->
+                        <details class="ru-bloque" data-tipos="contado volumen recompra promocion producto diferencial" style="margin-top:1rem; background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:0.75rem 1rem;">
+                            <summary style="cursor:pointer; font-weight:600; font-size:0.9rem; color:#334155;">🛡️ Opciones avanzadas: Filtros de Cartera, Segmento, SKUs Excluidos y Tope USD</summary>
+                            <div class="form-group-row" style="margin-top:0.75rem;">
+                                <div class="form-group ru-bloque" data-tipos="contado volumen recompra promocion producto" style="flex:1">
+                                    <label>Segmento de cliente</label>
+                                    <select id="ru-segmento-cliente">
+                                        <option value="*">Todos los clientes (*)</option>
+                                        <option value="comercial">Solo clientes Comerciales</option>
+                                        <option value="industrial">Solo clientes Industriales</option>
+                                    </select>
+                                </div>
+                                <div class="form-group" style="flex:1">
+                                    <label>Tope máximo en USD por orden <small style="font-weight:400;opacity:.7">(0 = sin tope)</small></label>
+                                    <input type="number" id="ru-tope-usd" step="0.01" min="0" value="0">
+                                </div>
+                                <div class="form-group ru-bloque" data-tipos="contado volumen recompra promocion producto" style="flex:1.3">
+                                    <label>Productos / SKUs excluidos <small style="font-weight:400;opacity:.7">(CSV de códigos o IDs)</small></label>
+                                    <input type="text" id="ru-productos-excluidos" placeholder="Ej: 0761, 0561 (opcional)">
+                                </div>
+                            </div>
+                            <div class="form-group-row ru-bloque" data-tipos="contado volumen recompra promocion producto" style="gap:1.5rem;">
+                                <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.86rem;">
+                                    <input type="checkbox" id="ru-exige-sin-mora"> Exigir cliente sin facturas vencidas (sin mora en CxC)
+                                </label>
+                                <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.86rem;">
+                                    <input type="checkbox" id="ru-exige-sin-huerfanos"> Exigir cliente sin pagos huérfanos abiertos
+                                </label>
+                            </div>
+                        </details>
+
+                        <div style="margin-top:1.2rem; display:flex; gap:.6rem; align-items:center; flex-wrap:wrap;">
+                            <button type="button" id="ru-btn-guardar" class="btn btn-primary" onclick="guardarReglaUnificada()">💾 Guardar regla</button>
                             <span id="ru-mensaje" style="font-size:.85rem;"></span>
                         </div>
                     </form>
@@ -3441,37 +3631,29 @@
 
                 <!-- Exclusiones Mutuas entre Descuentos/Promociones -->
                 <section class="config-card card" data-subpage="descuentos" style="grid-column: 1 / span 2; border-top: 3px solid #64748b;">
-                    <div class="panel-header">
-                        <h2>🚫 Exclusiones Mutuas de Descuentos</h2>
-                        <p>Define pares de descuentos/promociones que no pueden aplicarse simultáneamente. Se aplica el de mayor valor.</p>
+                    <div class="panel-header" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+                        <div>
+                            <h2>🚫 Exclusiones Mutuas de Descuentos</h2>
+                            <p>Define qué pares de descuentos no se acumulan y cómo se resuelve la competencia entre ellos.</p>
+                        </div>
+                        <button type="button" class="btn btn-secondary" onclick="window.nuevaExclusionEnConstructor()" style="padding:0.4rem 0.85rem; font-size:0.82rem;">➕ Nueva Exclusión</button>
                     </div>
-
-                    <!-- El formulario de esta familia se retiro el 11-sep-2026.
-                         Habia dos maneras de guardar la misma regla y eso era una
-                         trampa: el formulario unico (arriba, "Reglas de Descuento")
-                         cubre las nueve familias campo por campo -- verificado, y las
-                         cinco brechas que aparecian eran renombres. La tabla de abajo
-                         sigue listando las reglas: lo que se fue es el editor viejo,
-                         no la vista. -->
-                    <p class="panel-nota" style="padding:0.75rem 1rem;background:#f1f5f9;border-left:3px solid #0284c7;border-radius:6px;font-size:0.88rem;color:#334155;">
-                        Para crear o editar estas reglas usa el formulario
-                        <strong>Reglas de Descuento</strong>, que es el unico editor.
-                        Abajo siguen listadas las reglas vigentes.
-                    </p>
 
                     <div class="mini-table-wrapper">
                         <h3>Exclusiones Configuradas</h3>
                         <table class="cxc-table mini">
                             <thead>
                                 <tr>
-                                    <th>Descuento A</th>
+                                    <th>Componente A</th>
                                     <th>↔</th>
-                                    <th>Descuento B</th>
+                                    <th>Componente B</th>
+                                    <th>Resolución</th>
                                     <th>Estado</th>
+                                    <th>Acciones</th>
                                 </tr>
                             </thead>
                             <tbody id="exclusiones-table-body">
-                                <tr><td colspan="4" class="table-empty">Cargando exclusiones...</td></tr>
+                                <tr><td colspan="6" class="table-empty">Cargando exclusiones...</td></tr>
                             </tbody>
                         </table>
                     </div>

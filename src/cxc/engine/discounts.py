@@ -42,8 +42,12 @@ from ..models import (
 )
 from .business_days import fin_ventana_contado
 from .effective_dating import (
+    _excluida_por_lista,
+    _excluida_por_moneda,
+    _excluida_por_producto,
     _match_categoria,
     _match_lista,
+    _match_marca,
     _vigente,
     descuento_producto_vigente,
     descuento_vigente,
@@ -168,6 +172,12 @@ class EngineInputs:
     # 35% de 1.878,31. ``False`` deja el precio de lista bruto: es lo que usa el teorico de
     # Ventas (``ventas_teoricos``), que es el punto de comparacion de «lo que debio facturarse».
     base_con_descuento_de_linea: bool = True
+    # Filtros transversales parametrizables de cartera/segmento y empaque Paleta.
+    cliente_es_industrial: bool = False
+    cliente_tiene_mora: bool = False
+    ordenes_pagadas_ids: set[str] = field(default_factory=set)
+    paletas_por_producto: dict[str, Decimal] = field(default_factory=dict)
+    exclusiones_reglas_orden: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def feriados(self) -> frozenset[date]:
@@ -268,13 +278,18 @@ def _pares_exclusion(exclusiones: list[ExclusionRegla]) -> set[tuple[str, str]]:
 def _aplicar_exclusiones(
     valores: dict[str, Decimal], exclusiones: list[ExclusionRegla]
 ) -> dict[str, Decimal]:
-    """Anula el menor de cada par excluyente ("se aplica el de mayor valor",
-
-    tal como lo describe el panel de Configuración). Devuelve un dict nuevo.
+    """Resuelve pares excluyentes según ``modo_resolucion``:
+    - ``mayor_monto`` (default): conserva el de mayor valor en USD y anula el menor.
+    - ``gana_a``: prevalece siempre ``regla_tipo_a``.
+    - ``gana_b``: prevalece siempre ``regla_tipo_b``.
+    - ``reevaluar_usd``: reevalúa ruta (ej. ``contado_ves`` <-> ``bcv_completo``), sin anular aquí.
     """
     resultado = dict(valores)
     for ex in exclusiones:
-        if not getattr(ex, "activo", True):
+        if not ex.activo:
+            continue
+        modo = (ex.modo_resolucion or "mayor_monto").strip().lower()
+        if modo == "reevaluar_usd":
             continue
         ta = normalizar_componente_descuento(ex.regla_tipo_a)
         tb = normalizar_componente_descuento(ex.regla_tipo_b)
@@ -282,7 +297,11 @@ def _aplicar_exclusiones(
             continue
         va, vb = resultado[ta], resultado[tb]
         if va > 0 and vb > 0:
-            if va >= vb:
+            if modo == "gana_a":
+                resultado[tb] = Decimal("0")
+            elif modo == "gana_b":
+                resultado[ta] = Decimal("0")
+            elif va >= vb:
                 resultado[tb] = Decimal("0")
             else:
                 resultado[ta] = Decimal("0")
@@ -357,22 +376,27 @@ def limite_ventana_pago(
     fecha_emision: date,
     fecha_entrega: date | None,
     dias_credito: int,
+    dias_tipo: str = "calendario",
+    feriados: frozenset[date] = frozenset(),
 ) -> date | None:
     """Fecha límite (inclusive) de una "Ventana de pago", o ``None`` si el
 
     tipo es "no_aplica"/vacío/desconocido (sin restricción por esta ventana).
-    Ver ``ventana_pago_vigente`` para la semántica de cada tipo.
+    Soporta días ``"calendario"`` (default) o ``"habiles"`` (descontando fines
+    de semana y feriados registrados).
     """
     if not tipo or tipo == "no_aplica" or tipo not in VENTANA_PAGO_TIPOS:
         return None
     if tipo == "emision":
-        return fecha_emision + timedelta(days=dias)
-    if tipo == "entrega":
-        base = fecha_entrega or fecha_emision
-        return base + timedelta(days=dias)
-    # "vencimiento"
-    base = fecha_entrega or fecha_emision
-    return base + timedelta(days=dias_credito) + timedelta(days=dias)
+        ancla = fecha_emision
+    elif tipo == "entrega":
+        ancla = fecha_entrega or fecha_emision
+    else:  # "vencimiento"
+        ancla = (fecha_entrega or fecha_emision) + timedelta(days=dias_credito)
+
+    if (dias_tipo or "calendario").strip().lower() == "habiles":
+        return fin_ventana_contado(ancla, max(0, int(dias)), feriados)
+    return ancla + timedelta(days=dias)
 
 
 def ventana_pago_vigente(
@@ -383,20 +407,12 @@ def ventana_pago_vigente(
     fecha_emision: date,
     fecha_entrega: date | None,
     dias_credito: int,
+    dias_tipo: str = "calendario",
+    feriados: frozenset[date] = frozenset(),
 ) -> bool:
     """True si, a ``fecha_evaluacion``, el descuento sigue dentro de su
 
-    "Ventana de pago" configurada:
-
-    - ``"vencimiento"``: vigente mientras ``fecha_evaluacion`` no supere el
-      vencimiento (emisión/entrega + ``dias_credito``) MÁS ``dias`` de
-      margen -- ej. vencimiento + 3 días.
-    - ``"emision"``: vigente hasta ``dias`` días después de la emisión de
-      la orden, sin importar el vencimiento -- ej. solo 1 día tras emitida.
-    - ``"entrega"``: igual que "emision" pero contado desde la fecha de
-      entrega (si no hay entrega registrada, cae a la emisión).
-    - ``"no_aplica"`` (o vacío/desconocido): sin restricción de esta
-      ventana -- siempre vigente por este criterio.
+    "Ventana de pago" configurada (en días calendario o hábiles).
     """
     limite = limite_ventana_pago(
         tipo,
@@ -404,6 +420,8 @@ def ventana_pago_vigente(
         fecha_emision=fecha_emision,
         fecha_entrega=fecha_entrega,
         dias_credito=dias_credito,
+        dias_tipo=dias_tipo,
+        feriados=feriados,
     )
     if limite is None:
         return True
@@ -478,25 +496,117 @@ _CATEGORIAS_TODAS = frozenset({"", "*", "TODAS", "TODOS", "ALL", "GLOBAL"})
 
 
 def _lineas_del_descuento(promos: list[Any], regla_id: str, lineas: list[Any]) -> list[Any]:
-    """Las líneas sobre las que la regla que puso el porcentaje aplica su descuento.
-
-    Se busca la regla por ``regla_id`` y no por posición: el porcentaje sale de un
-    ``max`` sobre varias promociones activas, así que filtrar con la categoría de
-    otra regla aplicaría el descuento a líneas que esa regla no cubre.
-
-    Sin categorías declaradas devuelve **todas**, que es lo que esta rama hacía
-    antes de que el campo existiera. Una regla vieja no cambia de comportamiento.
-
-    Ojo con no confundir este campo con ``categorias_aplica``, que gobierna qué
-    unidades CALIFICAN para ``compra_minima``. Son dos preguntas distintas y hay
-    tests que fijan la segunda.
-    """
+    """Las líneas sobre las que la regla que puso el porcentaje aplica su descuento."""
     elegida = next((p for p in promos if getattr(p, "regla_id", "") == regla_id), None)
     crudo = str(getattr(elegida, "categorias_descuento", "") or "") if elegida else ""
     pedidas = {c.strip().upper() for c in crudo.split(",") if c.strip()}
+    excluidos_prod = str(getattr(elegida, "productos_excluidos", "") or "") if elegida else ""
+    base_lineas = [
+        ln
+        for ln in lineas
+        if not _excluida_por_producto(excluidos_prod, getattr(ln, "producto", ""))
+    ]
     if not pedidas or pedidas & _CATEGORIAS_TODAS:
-        return list(lineas)
-    return [ln for ln in lineas if (getattr(ln, "categoria", "") or "").strip().upper() in pedidas]
+        return list(base_lineas)
+    return [
+        ln
+        for ln in base_lineas
+        if _match_categoria(
+            crudo,
+            getattr(ln, "categoria", ""),
+            getattr(ln, "presentacion", ""),
+            getattr(ln, "subcategoria", ""),
+        )
+    ]
+
+
+def _cumple_filtros_cliente_y_cartera(regla: Any, inp: EngineInputs) -> bool:
+    """Evalúa los filtros transversales de segmento y cartera configurados en la regla."""
+    seg = (getattr(regla, "segmento_cliente", "*") or "*").strip().lower()
+    if seg == "industrial" and not inp.cliente_es_industrial:
+        return False
+    if seg == "comercial" and inp.cliente_es_industrial:
+        return False
+    if getattr(regla, "exige_sin_mora", False) and inp.cliente_tiene_mora:
+        return False
+    return not (getattr(regla, "exige_sin_huerfanos", False) and inp.cliente_tiene_pagos_huerfanos)
+
+
+def _cumple_moneda_regla(regla: Any, moneda_pago: str) -> bool:
+    excl = getattr(regla, "monedas_excluidas", "") or ""
+    if _excluida_por_moneda(excl, moneda_pago):
+        return False
+    aplicables = getattr(regla, "monedas_aplicables", "*") or "*"
+    if aplicables and aplicables != "*":
+        validas = [m.strip().upper() for m in str(aplicables).split(",") if m.strip()]
+        if validas and "*" not in validas and moneda_pago.upper() not in validas:
+            return False
+    return True
+
+
+def _aplicar_tope_regla(regla: Any, monto: Decimal) -> Decimal:
+    tope = getattr(regla, "tope_usd", Decimal("0")) or Decimal("0")
+    if tope > Decimal("0") and monto > tope:
+        return tope
+    return monto
+
+
+def _calcular_aporte_monetario(regla: Any, base: Decimal, porcentaje: Decimal) -> Decimal:
+    if base <= Decimal("0"):
+        return Decimal("0")
+    tipo_b = (getattr(regla, "tipo_beneficio", "descuento") or "descuento").strip().lower()
+    if tipo_b == "monto_fijo":
+        fijo = getattr(regla, "monto_fijo", Decimal("0")) or Decimal("0")
+        bruto = min(base, max(Decimal("0"), fijo))
+    else:
+        bruto = base * porcentaje
+    return _aplicar_tope_regla(regla, bruto)
+
+
+def _unidades_por_paleta_producto(inp: EngineInputs, producto: str) -> Decimal:
+    clave = str(producto or "").strip()
+    if not clave:
+        return Decimal("0")
+    upp = inp.paletas_por_producto.get(clave, Decimal("0"))
+    if upp > Decimal("0"):
+        return upp
+    try:
+        return inp.price_resolver.unidades_por_paleta(clave)
+    except Exception:
+        return Decimal("0")
+
+
+def _medir_linea_en_unidad(
+    inp: EngineInputs,
+    ln: LineaOrden,
+    unidad: str,
+    *,
+    cantidad_override: Decimal | None = None,
+) -> Decimal:
+    """Convierte la cantidad efectiva de una línea a la unidad declarada por la regla:
+    UNIDADES/CAJAS/PAILAS/TAMBORES, LITROS, USD (lista USD activa sin IVA) o PALETAS.
+    """
+    qty = cantidad_override if cantidad_override is not None else _cantidad_efectiva(inp, ln)
+    if qty <= Decimal("0"):
+        return Decimal("0")
+    u = (unidad or "UNIDADES").strip().upper()
+    if u in ("LITROS", "L"):
+        try:
+            vol_u = inp.price_resolver.volumen(ln.producto)
+        except Exception:
+            vol_u = Decimal("0")
+        return qty * vol_u
+    if u in ("USD", "DOLARES", "MONTO"):
+        bruto_inp = replace(inp, base_con_descuento_de_linea=False)
+        try:
+            precio_usd = _precio_unitario_linea(bruto_inp, ln, _lista_usd_activa(inp))
+        except KeyError:
+            precio_usd = ln.precio_unitario
+        return qty * precio_usd
+    if u in ("PALETAS", "PALETA"):
+        upp = _unidades_por_paleta_producto(inp, ln.producto)
+        return (qty / upp) if upp > Decimal("0") else Decimal("0")
+    return qty
 
 
 def _lista_pareada(inp: EngineInputs, destino_usd: bool) -> str | None:
@@ -933,6 +1043,31 @@ def lineas_con_precio(inp: EngineInputs, lista: str) -> list[dict[str, Any]]:
     return filas
 
 
+def _promo_aplica_en_ciclo(promo: PromocionPrimeraCompra, es_primera_compra: bool) -> bool:
+    ciclo = (promo.ciclo_cliente or "").strip().lower()
+    if ciclo == "solo_primera":
+        return es_primera_compra
+    if ciclo == "solo_recurrentes":
+        return not es_primera_compra
+    if ciclo == "todas":
+        return True
+    if es_primera_compra:
+        return True
+    return not promo.solo_primera_compra
+
+
+def _unidades_regalo_promo(promo: PromocionPrimeraCompra, units_califican: Decimal) -> Decimal:
+    modo = (promo.modo_escalado or "fijo").strip().lower()
+    if modo == "multiplo" and promo.compra_minima > Decimal("0"):
+        bloques = int(units_califican // promo.compra_minima)
+        cant = promo.valor * Decimal(bloques)
+    else:
+        cant = promo.valor
+    if promo.tope_unidades_regalo > Decimal("0") and cant > promo.tope_unidades_regalo:
+        cant = promo.tope_unidades_regalo
+    return max(Decimal("0"), cant)
+
+
 def _evaluar_promociones_producto(
     promos_activas: list[PromocionPrimeraCompra],
     inp: EngineInputs,
@@ -940,85 +1075,79 @@ def _evaluar_promociones_producto(
     *,
     fallback_industrial: bool,
 ) -> tuple[Decimal, DescuentoAplicado | None]:
-    """Obsequio de producto (conjunto/solo_uno) o, si ninguno matchea,
-
-    descuento porcentual general -- misma lógica para "Primera Compra" y
-    para promociones "Recurrente" (``solo_primera_compra=False``), ver
-    ``_calcular_componentes``. ``fallback_industrial`` controla si, cuando
-    NO hay ninguna promo configurada, se aplica el 2% por defecto solo a
-    líneas Industrial (comportamiento histórico de "primera compra sin
-    promos") -- las promos "recurrente" fuera de la primera compra NO
-    deben inventar ese 2% de la nada, solo actúan si hay una regla
-    explícitamente configurada.
-
-    Bug real corregido (auditoría de reglas, agosto 2026): la rama
-    porcentual coercía ``pct_general == 0`` a 2% SIEMPRE, también para las
-    promos recurrentes. Ese guard convertía un ``descuento_fallback``
-    configurado EXPLÍCITAMENTE en 0 -- que es lo que tienen las dos reglas
-    reales de producción, o sea "si no alcanza la compra mínima, no hay
-    nada" -- en un 2% inventado sobre el subtotal COMPLETO de la orden
-    (todas las líneas, no solo las de la categoría de la promo). Con
-    ``PROMO_12_MAS_1`` (recurrente, activa desde marzo 2026, compra mínima
-    12 cajas) eso significaba que toda orden recurrente con menos de 12
-    cajas venía recibiendo un 2% que nadie configuró, contradiciendo lo que
-    este mismo docstring ya declaraba sobre ``fallback_industrial``. La
-    coerción se mantiene solo bajo ``fallback_industrial`` (primera
-    compra), donde el 2% sí es un incentivo definido por negocio.
+    """Obsequio de producto (conjunto/solo_uno, fijo o escalado por múltiplo) o,
+    si ningún SKU de obsequio está presente en la orden (y no vino ya regalado al
+    100%), cae a la rama porcentual / monto fijo (ej. 2% Comercial Primera Compra).
     """
     nc = Decimal("0")
     detalle_nc: DescuentoAplicado | None = None
+    ya_regalo_en_orden = False
 
-    prod_promos_califican = []
+    prod_promos_califican: list[tuple[PromocionPrimeraCompra, Decimal]] = []
     for p in promos_activas:
         if p.tipo_beneficio == "producto":
             cats = [c.strip() for c in p.categorias_aplica.split(",") if c.strip()]
             units = sum(
-                _cantidad_efectiva(inp, ln)
-                for ln in inp.lineas
-                if p.categorias_aplica == "*"
-                or ln.categoria in cats
-                or ln.categoria_madre in cats
-                or ln.presentacion in cats
+                (
+                    _medir_linea_en_unidad(inp, ln, p.unidad_medida)
+                    for ln in inp.lineas
+                    if not _excluida_por_producto(p.productos_excluidos, ln.producto)
+                    and (
+                        p.categorias_aplica == "*"
+                        or ln.categoria in cats
+                        or ln.categoria_madre in cats
+                        or ln.presentacion in cats
+                        or any(
+                            _match_categoria(
+                                c, ln.categoria, ln.presentacion, getattr(ln, "subcategoria", "")
+                            )
+                            for c in cats
+                        )
+                    )
+                ),
+                Decimal("0"),
             )
             if units >= p.compra_minima:
-                prod_promos_califican.append(p)
+                prod_promos_califican.append((p, units))
 
     if prod_promos_califican:
-        best_promo = max(prod_promos_califican, key=lambda p: p.compra_minima)
+        best_promo, best_units = max(prod_promos_califican, key=lambda item: item[0].compra_minima)
         lista_prod = [x.strip() for x in best_promo.productos.split(",") if x.strip()]
         if best_promo.regalo_tipo == "conjunto":
+            cant_regalo = _unidades_regalo_promo(best_promo, best_units)
+            ya_regalo_en_orden = any(
+                ln.producto in lista_prod and ln.descuento >= Decimal("99.9") for ln in inp.lineas
+            )
             nc_acum = Decimal("0")
-            for prod in lista_prod:
-                matching_lines = [ln for ln in inp.lineas if ln.producto == prod]
-                if matching_lines:
-                    for ln in matching_lines:
-                        if ln.descuento < Decimal("99.9"):
-                            nc_acum += min(ln.cantidad, best_promo.valor) * ln.precio_unitario
-            nc = nc_acum
+            if not ya_regalo_en_orden and cant_regalo > Decimal("0"):
+                for prod in lista_prod:
+                    matching_lines = [ln for ln in inp.lineas if ln.producto == prod]
+                    if matching_lines:
+                        for ln in matching_lines:
+                            if ln.descuento < Decimal("99.9"):
+                                nc_acum += min(ln.cantidad, cant_regalo) * ln.precio_unitario
+            nc = _aplicar_tope_regla(best_promo, nc_acum)
             if nc > 0:
+                etq_conj = (best_promo.etiqueta or "").strip()
+                desc_conj = (
+                    f"{etq_conj} ({', '.join(lista_prod)})"
+                    if etq_conj
+                    else f"NC obsequio conjunto ({', '.join(lista_prod)})"
+                )
                 detalle_nc = DescuentoAplicado(
                     origen="primera_compra",
-                    descripcion=f"NC obsequio conjunto ({', '.join(lista_prod)})",
+                    descripcion=desc_conj,
                     monto=q2(nc),
                     regla_id=getattr(best_promo, "regla_id", ""),
                 )
         else:  # "solo_uno"
-            # El obsequio puede ser CUALQUIER producto de CUALQUIERA de las promos
-            # que calificaron (confirmado por el usuario, 30-sep-2026: liga de
-            # frenos, elevador de octanaje o Clasico 20W50 -- los dos primeros de
-            # PROMO_NUEVO_GLOBAL, el tercero de PROMO_12_MAS_1). Antes solo se
-            # miraban los productos de la promo con mayor compra minima, y una
-            # orden que regalaba el producto de la otra quedaba sin NC de obsequio.
             promos_solo_uno = [
-                p for p in prod_promos_califican if p.regalo_tipo != "conjunto"
+                (p, u) for p, u in prod_promos_califican if p.regalo_tipo != "conjunto"
             ]
             productos_por_promo = [
-                (p, {x.strip() for x in p.productos.split(",") if x.strip()})
-                for p in promos_solo_uno
+                (p, u, {x.strip() for x in p.productos.split(",") if x.strip()})
+                for p, u in promos_solo_uno
             ]
-            # Un obsequio ya entregado en la orden cuenta aunque sea de una promo que
-            # la orden no alcanza a calificar (p. ej. 9 cajas no llegan al minimo de
-            # 12 de PROMO_12_MAS_1, pero el Clasico regalado igual ya es el obsequio).
             productos_ya_regalables = set()
             for p in promos_activas:
                 if p.tipo_beneficio == "producto" and p.regalo_tipo != "conjunto":
@@ -1030,107 +1159,134 @@ def _evaluar_promociones_producto(
                 for ln in inp.lineas
                 if ln.producto in productos_ya_regalables
             )
+            ya_regalo_en_orden = gifted_in_lines
             if not gifted_in_lines:
                 candidatos = [
-                    (ln, promo)
-                    for promo, prods in productos_por_promo
+                    (ln, promo, _unidades_regalo_promo(promo, u_cal))
+                    for promo, u_cal, prods in productos_por_promo
                     for ln in inp.lineas
                     if ln.producto in prods and ln.descuento < Decimal("99.9")
                 ]
+                candidatos = [c for c in candidatos if c[2] > Decimal("0")]
                 if candidatos:
-                    best_line, promo_regalo = max(
+                    best_line, promo_regalo, cant_reg = max(
                         candidatos,
-                        key=lambda c: min(c[0].cantidad, c[1].valor) * c[0].precio_unitario,
+                        key=lambda c: min(c[0].cantidad, c[2]) * c[0].precio_unitario,
                     )
-                    nc = min(best_line.cantidad, promo_regalo.valor) * best_line.precio_unitario
+                    nc_bruto = min(best_line.cantidad, cant_reg) * best_line.precio_unitario
+                    nc = _aplicar_tope_regla(promo_regalo, nc_bruto)
                     detalle_nc = DescuentoAplicado(
                         origen="primera_compra",
                         descripcion=f"NC obsequio ({best_line.producto})",
                         monto=q2(nc),
                         regla_id=getattr(promo_regalo, "regla_id", ""),
                     )
-    else:
-        pct_general = Decimal("0.0")
-        # Qué regla puso el porcentaje. Vacío cuando el 2% sale del
-        # fallback de primera compra, que no viene de ninguna regla
-        # configurada -- distinguirlo es justamente lo que permite auditar
-        # si un descuento lo otorgó una regla o un valor por defecto.
-        regla_pct_general = ""
-        if promos_activas:
-            pcts: list[tuple[Decimal, str]] = []
-            for p in promos_activas:
-                valor_p = p.valor if p.tipo_beneficio == "porcentaje" else p.descuento_fallback
-                pcts.append((valor_p, getattr(p, "regla_id", "")))
-            if pcts:
-                pct_general, regla_pct_general = max(pcts, key=lambda x: x[0])
-            if pct_general == 0 and fallback_industrial:
-                # El 2% NO es un valor inventado: es el ``descuento_fallback``
-                # que lleva la propia regla de primera compra, y el usuario
-                # confirmó (septiembre 2026) que es "el único fallback de 2%
-                # autorizado/registrado". Así que se atribuye a esa regla en
-                # vez de reportarse como "sin regla" -- si no, el desglose
-                # haría parecer que el motor regala un 2% que nadie configuró.
-                pct_general = Decimal("0.02")
-                regla_pct_general = next(
-                    (
-                        getattr(p, "regla_id", "")
-                        for p in promos_activas
-                        if getattr(p, "descuento_fallback", None) == Decimal("0.02")
-                    ),
-                    getattr(promos_activas[0], "regla_id", "") if promos_activas else "",
-                )
 
-        if promos_activas:
-            # La regla decide sobre qué líneas aplica su porcentaje. Antes esta
-            # rama sumaba TODAS sin excepción, y por eso configurar el 2 % de
-            # primera compra como regla ensanchaba la base a las Industrial --
-            # justo lo contrario del respaldo, que suma solo las Comercial.
-            # Con el campo vacío el comportamiento es el de antes.
-            nc = (
-                sum(
+    # Si ninguna promo de producto calificó, O si calificó por cajas pero el cliente
+    # NO llevó ningún SKU de obsequio en la orden (ni vino regalado al 100%), cae a
+    # las promociones porcentuales / monto fijo (ej. 2% Comercial Primera Compra).
+    if nc == 0 and not ya_regalo_en_orden and promos_activas:
+        promos_fijas = [p for p in promos_activas if p.tipo_beneficio == "monto_fijo"]
+        if promos_fijas:
+            mejor_fija = max(promos_fijas, key=lambda p: p.valor)
+            base_fija = sum(
+                (
                     _precio_linea(inp, ln, lista)
-                    for ln in _lineas_del_descuento(promos_activas, regla_pct_general, inp.lineas)
-                )
-                * pct_general
+                    for ln in _lineas_del_descuento(promos_activas, mejor_fija.regla_id, inp.lineas)
+                ),
+                Decimal("0"),
+            )
+            nc = _aplicar_tope_regla(
+                mejor_fija, min(base_fija, max(Decimal("0"), mejor_fija.valor))
             )
             if nc > 0:
-                # La etiqueta decía "Descuento primera compra" SIEMPRE, sin
-                # importar si esto corría por el camino de primera compra
-                # real (``fallback_industrial=True``) o por el de
-                # promociones "Recurrente" (``solo_primera_compra=False``,
-                # ver el docstring de esta función). Hallazgo real de
-                # producción (22-sep-2026, orden S01046): una promo
-                # "Recurrente" tipo producto (``PROMO_NUEVO_GLOBAL``, sin
-                # relación con la primera compra del cliente) mostraba
-                # "Descuento primera compra 2.00%" en una orden que era la
-                # compra número 18 del cliente -- confuso aunque el monto
-                # fuera el que la regla realmente otorgaba. Se usa la
-                # descripción propia de la regla cuando existe; si no, un
-                # rótulo genérico que no asume "primera compra".
-                if fallback_industrial:
-                    etiqueta = f"Descuento primera compra {pct_general * 100:.2f}%"
-                else:
-                    regla_ganadora = next(
-                        (
-                            p
-                            for p in promos_activas
-                            if getattr(p, "regla_id", "") == regla_pct_general
-                        ),
-                        None,
-                    )
-                    desc_regla = (
-                        str(getattr(regla_ganadora, "descripcion", "") or "").strip()
-                        if regla_ganadora is not None
-                        else ""
-                    )
-                    etiqueta = desc_regla or f"Descuento recurrente {pct_general * 100:.2f}%"
+                desc_fija = (
+                    mejor_fija.descripcion or mejor_fija.etiqueta or "Promoción monto fijo"
+                ).strip()
                 detalle_nc = DescuentoAplicado(
                     origen="primera_compra" if fallback_industrial else "recurrente",
-                    descripcion=etiqueta,
+                    descripcion=desc_fija,
                     monto=q2(nc),
-                    regla_id=regla_pct_general,
-                    porcentaje=pct_general,
+                    regla_id=mejor_fija.regla_id,
                 )
+            return nc, detalle_nc
+
+        pct_general = Decimal("0.0")
+        regla_pct_general = ""
+        pcts: list[tuple[Decimal, int, str]] = []
+        for p in promos_activas:
+            if p.tipo_beneficio == "porcentaje":
+                cats_p = [c.strip() for c in p.categorias_aplica.split(",") if c.strip()]
+                units_p = sum(
+                    (
+                        _medir_linea_en_unidad(inp, ln, p.unidad_medida)
+                        for ln in inp.lineas
+                        if not _excluida_por_producto(p.productos_excluidos, ln.producto)
+                        and (
+                            p.categorias_aplica == "*"
+                            or any(
+                                _match_categoria(
+                                    c,
+                                    ln.categoria,
+                                    ln.presentacion,
+                                    getattr(ln, "subcategoria", ""),
+                                )
+                                for c in cats_p
+                            )
+                        )
+                    ),
+                    Decimal("0"),
+                )
+                if units_p < p.compra_minima:
+                    continue
+                valor_p = p.valor
+                es_regla_pct = 1
+            else:
+                valor_p = p.descuento_fallback
+                es_regla_pct = 0
+            pcts.append((valor_p, es_regla_pct, getattr(p, "regla_id", "")))
+        if pcts:
+            pct_general, _, regla_pct_general = max(pcts, key=lambda x: (x[0], x[1]))
+        if pct_general == 0 and fallback_industrial and not prod_promos_califican:
+            pct_general = Decimal("0.02")
+            regla_pct_general = next(
+                (
+                    getattr(p, "regla_id", "")
+                    for p in promos_activas
+                    if getattr(p, "descuento_fallback", None) == Decimal("0.02")
+                ),
+                getattr(promos_activas[0], "regla_id", "") if promos_activas else "",
+            )
+
+        regla_ganadora = next(
+            (p for p in promos_activas if getattr(p, "regla_id", "") == regla_pct_general),
+            None,
+        )
+        nc_bruto = (
+            sum(
+                _precio_linea(inp, ln, lista)
+                for ln in _lineas_del_descuento(promos_activas, regla_pct_general, inp.lineas)
+            )
+            * pct_general
+        )
+        nc = _aplicar_tope_regla(regla_ganadora, nc_bruto) if regla_ganadora else nc_bruto
+        if nc > 0:
+            if fallback_industrial:
+                etiqueta = f"Descuento primera compra {pct_general * 100:.2f}%"
+            else:
+                desc_regla = (
+                    str(getattr(regla_ganadora, "descripcion", "") or "").strip()
+                    if regla_ganadora is not None
+                    else ""
+                )
+                etiqueta = desc_regla or f"Descuento recurrente {pct_general * 100:.2f}%"
+            detalle_nc = DescuentoAplicado(
+                origen="primera_compra" if fallback_industrial else "recurrente",
+                descripcion=etiqueta,
+                monto=q2(nc),
+                regla_id=regla_pct_general,
+                porcentaje=pct_general,
+            )
 
     return nc, detalle_nc
 
@@ -1218,6 +1374,22 @@ def _calcular_componentes(
     # abono, no por línea). Es una limitación real de estos 2 tipos de
     # descuento, no un olvido.
 
+    # Moneda efectiva de pago de la orden actual para filtrar reglas no-contado.
+    if inp.abonos:
+        moneda_pago_orden = "USD"
+        if pura_bcv:
+            monedas_abono_actual = {
+                pago.moneda.value
+                for _, pago in inp.abonos
+                if hasattr(pago, "moneda") and pago.moneda
+            }
+            if monedas_abono_actual == {"VES"}:
+                moneda_pago_orden = "VES"
+    else:
+        moneda_pago_orden = "VES" if pura_bcv else "USD"
+    fechas_abonos_orden = [v.hora_pago_confirmada.date() for v, _ in inp.abonos]
+    fecha_ventana_orden = max(fechas_abonos_orden) if fechas_abonos_orden else inp.fecha_calculo
+
     # (a) Recurrencia — vigente a la fecha de la orden (sección 4.3a)
     pct_recompra = Decimal("0")
     nc = Decimal("0")
@@ -1228,12 +1400,31 @@ def _calcular_componentes(
         promos_activas = [
             p
             for p in promociones_ok
-            if _vigente(p.vigencia_desde, p.vigencia_hasta, p.activo, fecha_orden)
+            if _promo_aplica_en_ciclo(p, True)
+            and _vigente(p.vigencia_desde, p.vigencia_hasta, p.activo, fecha_orden)
             and _match_lista(
                 getattr(p, "listas_aplicables", "*"),
                 lista,
                 inp.valid_ves or None,
                 inp.valid_usd or None,
+            )
+            and not _excluida_por_lista(
+                getattr(p, "listas_excluidas", ""),
+                lista,
+                inp.valid_ves or None,
+                inp.valid_usd or None,
+            )
+            and _cumple_moneda_regla(p, moneda_pago_orden)
+            and _cumple_filtros_cliente_y_cartera(p, inp)
+            and ventana_pago_vigente(
+                p.ventana_pago_tipo,
+                p.ventana_pago_dias,
+                fecha_ventana_orden,
+                fecha_emision=inp.orden.fecha,
+                fecha_entrega=inp.orden.fecha_entrega,
+                dias_credito=inp.orden.dias_credito,
+                dias_tipo=p.ventana_dias_tipo,
+                feriados=inp.feriados,
             )
         ]
         nc, detalle_nc = _evaluar_promociones_producto(
@@ -1250,6 +1441,14 @@ def _calcular_componentes(
                 inp.valid_ves or None,
                 inp.valid_usd or None,
             )
+            and not _excluida_por_lista(
+                getattr(r, "listas_excluidas", ""),
+                lista,
+                inp.valid_ves or None,
+                inp.valid_usd or None,
+            )
+            and _cumple_moneda_regla(r, moneda_pago_orden)
+            and _cumple_filtros_cliente_y_cartera(r, inp)
         ]
         if not recompras_activas and reglas_recurrencia_ok:
             regla = regla_recurrencia_vigente(
@@ -1271,14 +1470,6 @@ def _calcular_componentes(
                 ]
 
         if recompras_activas:
-            # Ventana de recompra (reemplaza el criterio "primera orden del
-            # mes"): aplica si la orden INMEDIATAMENTE anterior del cliente
-            # está totalmente pagada, y esta orden llega dentro de (días de
-            # crédito reales de esa orden anterior + dias_gracia de la
-            # regla). ``orden_anterior_cliente``/``_vincs`` los calcula
-            # ``EngineRunner.build_inputs`` (necesita repo para las
-            # vinculaciones de OTRA orden). Sin orden anterior (primer
-            # pedido del cliente) no hay recompra posible.
             orden_anterior = inp.orden_anterior_cliente
             pagada_completo = False
             if orden_anterior is not None:
@@ -1289,20 +1480,6 @@ def _calcular_componentes(
                     if inp.orden_anterior_cliente_vincs
                     else Decimal("0")
                 )
-                # El MENOR entre su teórico y lo que Odoo le facturó
-                # (decisión del usuario, septiembre 2026, opción B).
-                #
-                # El teórico solo no alcanza: hay 50 órdenes cuyo teórico
-                # queda POR ENCIMA de lo facturado, y exigirlo le negaría la
-                # recompra a un cliente que pagó todo lo que se le cobró.
-                # Esa discrepancia entre teórico y factura es algo a
-                # auditar aparte -- se vendió por debajo de lista, o el
-                # teórico está mal -- no un motivo para quitarle el
-                # descuento a quien no tuvo nada que ver.
-                #
-                # Y el ``monto_total`` solo tampoco: es el precio de lista
-                # SIN los descuentos que el cliente sí se ganó, y dejaba
-                # afuera a 33 órdenes que habían pagado su teórico completo.
                 candidatos = [orden_anterior.monto_total]
                 if inp.orden_anterior_objetivo is not None:
                     candidatos.append(inp.orden_anterior_objetivo)
@@ -1311,58 +1488,86 @@ def _calcular_componentes(
 
             if orden_anterior is not None and pagada_completo:
                 recompra_monto = Decimal("0")
-                # Reglas en modo "subtotal" se deduplican por regla_id: el %
-                # se aplica UNA sola vez sobre precio_base, sin importar
-                # cuántas líneas matcheen esa misma regla.
-                # Los tramos miran el TOTAL de la orden, no cada línea
-                # (decisión del usuario, septiembre 2026). Antes el tramo se
-                # elegía con la cantidad de UNA línea: una orden con tres
-                # líneas de 2 cajas (6 en total) caía en el Tramo 1 (3 %)
-                # en vez del Tramo 2 (5 %), porque ninguna línea sola
-                # llegaba a 5.
-                #
-                # El total se cuenta por regla, sumando solo las líneas que
-                # esa regla matchea por marca/categoría -- una regla acotada
-                # a una marca no debe sumar cajas de otras.
                 reglas_recompra_subtotal: dict[str, Any] = {}
                 lineas_por_regla: dict[str, list[Any]] = {}
                 total_por_regla: dict[str, Decimal] = {}
                 reglas_por_id = {rc.regla_id: rc for rc in recompras_activas}
+                fechas_pago_ant = [
+                    v.hora_pago_confirmada.date() for v in inp.orden_anterior_cliente_vincs
+                ]
+                fecha_liq_ant = max(fechas_pago_ant) if fechas_pago_ant else None
+
                 for ln in inp.lineas:
                     for rc in recompras_activas:
-                        marca_ok = (
-                            rc.marca == "*"
-                            or rc.marca.upper() in ln.resolved_marca.upper()
-                            or ln.resolved_marca.upper() in rc.marca.upper()
-                        )
-                        cat_ok = (
-                            _match_categoria(rc.categoria, ln.categoria)
-                            or _match_categoria(rc.categoria, ln.presentacion)
-                            or _match_categoria(rc.categoria, ln.categoria_madre)
-                            or _match_categoria(rc.categoria, getattr(ln, "subcategoria", ""))
-                        )
-                        ventana_ok = ventana_pago_vigente(
-                            getattr(rc, "ventana_pago_tipo", "vencimiento"),
-                            getattr(rc, "ventana_pago_dias", 3),
-                            fecha_orden,
-                            fecha_emision=orden_anterior.fecha,
-                            fecha_entrega=None,
-                            dias_credito=orden_anterior.dias_credito,
-                        )
+                        if _excluida_por_producto(rc.productos_excluidos, ln.producto):
+                            continue
+                        marca_ok = _match_marca(rc.marca, ln.resolved_marca)
+                        cat_ok = _match_categoria(
+                            rc.categoria,
+                            ln.categoria,
+                            ln.presentacion,
+                            getattr(ln, "subcategoria", ""),
+                        ) or _match_categoria(rc.categoria, ln.categoria_madre)
+
+                        if rc.dias_max_post_pago > 0:
+                            if fecha_liq_ant is None:
+                                ventana_ok = False
+                            else:
+                                entrega_ant = (
+                                    orden_anterior.fecha_entrega
+                                    if (
+                                        orden_anterior.fecha_entrega is not None
+                                        and orden_anterior.fecha_entrega >= orden_anterior.fecha
+                                    )
+                                    else None
+                                )
+                                pago_a_tiempo = ventana_pago_vigente(
+                                    rc.ventana_pago_tipo,
+                                    rc.ventana_pago_dias,
+                                    fecha_liq_ant,
+                                    fecha_emision=orden_anterior.fecha,
+                                    fecha_entrega=entrega_ant,
+                                    dias_credito=orden_anterior.dias_credito,
+                                    dias_tipo=rc.ventana_dias_tipo,
+                                    feriados=inp.feriados,
+                                )
+                                limite_post = limite_ventana_pago(
+                                    "emision",
+                                    rc.dias_max_post_pago,
+                                    fecha_emision=fecha_liq_ant,
+                                    fecha_entrega=None,
+                                    dias_credito=0,
+                                    dias_tipo=rc.ventana_dias_tipo,
+                                    feriados=inp.feriados,
+                                )
+                                recompra_a_tiempo = (
+                                    limite_post is None or fecha_orden <= limite_post
+                                )
+                                ventana_ok = pago_a_tiempo and recompra_a_tiempo
+                        else:
+                            ventana_ok = ventana_pago_vigente(
+                                getattr(rc, "ventana_pago_tipo", "vencimiento"),
+                                getattr(rc, "ventana_pago_dias", 3),
+                                fecha_orden,
+                                fecha_emision=orden_anterior.fecha,
+                                fecha_entrega=None,
+                                dias_credito=orden_anterior.dias_credito,
+                                dias_tipo=rc.ventana_dias_tipo,
+                                feriados=inp.feriados,
+                            )
+
                         if marca_ok and cat_ok and ventana_ok:
                             lineas_por_regla.setdefault(rc.regla_id, []).append(ln)
                             total_por_regla[rc.regla_id] = total_por_regla.get(
                                 rc.regla_id, Decimal("0")
-                            ) + _cantidad_efectiva(inp, ln)
+                            ) + _medir_linea_en_unidad(inp, ln, rc.unidad_medida)
 
-                # De las reglas cuyo total cae dentro de su tramo, gana la de
-                # mayor porcentaje -- mismo criterio que antes, ahora
-                # decidido una vez por orden en vez de una por línea.
                 mejor = None
                 for regla_id, total in total_por_regla.items():
                     rc = reglas_por_id[regla_id]
                     if rc.min_unidades <= total <= rc.max_unidades and (
-                        mejor is None or rc.porcentaje > mejor.porcentaje
+                        mejor is None
+                        or (rc.porcentaje, rc.monto_fijo) > (mejor.porcentaje, mejor.monto_fijo)
                     ):
                         mejor = rc
                 componentes_recompra: list[dict[str, Any]] = []
@@ -1377,26 +1582,32 @@ def _calcular_componentes(
                             ),
                             Decimal("0"),
                         )
-                        aporte_rec = base_rec * mejor.porcentaje
+                        aporte_rec = _calcular_aporte_monetario(mejor, base_rec, mejor.porcentaje)
                         recompra_monto += aporte_rec
                         componentes_recompra.append(
                             {
                                 "regla_id": mejor.regla_id,
-                                "descripcion": "Recompra por línea",
+                                "descripcion": (
+                                    mejor.etiqueta or "Recompra sobre subtotal calificable"
+                                ).strip(),
                                 "monto": str(q2(aporte_rec)),
                                 "porcentaje": str(mejor.porcentaje),
                                 "base": str(q2(base_rec)),
-                                "alcance": "línea",
+                                "alcance": "subtotal sin IVA (productos calificables)",
                             }
                         )
 
                 for regla_subtotal in reglas_recompra_subtotal.values():
-                    aporte_rs = precio_base * regla_subtotal.porcentaje
+                    aporte_rs = _calcular_aporte_monetario(
+                        regla_subtotal, precio_base, regla_subtotal.porcentaje
+                    )
                     recompra_monto += aporte_rs
                     componentes_recompra.append(
                         {
                             "regla_id": regla_subtotal.regla_id,
-                            "descripcion": "Recompra sobre subtotal",
+                            "descripcion": (
+                                regla_subtotal.etiqueta or "Recompra sobre subtotal"
+                            ).strip(),
                             "monto": str(q2(aporte_rs)),
                             "porcentaje": str(regla_subtotal.porcentaje),
                             "base": str(q2(precio_base)),
@@ -1406,9 +1617,10 @@ def _calcular_componentes(
 
                 if recompra_monto > 0:
                     pct_recompra = recompra_monto
+                    etq_rec = (mejor.etiqueta if mejor is not None else "").strip()
                     detalle_recompra = DescuentoAplicado(
                         origen="recurrencia",
-                        descripcion="Recompra recurrencia",
+                        descripcion=etq_rec or "Recompra recurrencia",
                         monto=q2(recompra_monto),
                         componentes=componentes_recompra,
                         regla_id=(
@@ -1416,30 +1628,37 @@ def _calcular_componentes(
                             if len(componentes_recompra) == 1
                             else ""
                         ),
+                        porcentaje=mejor.porcentaje if mejor is not None else None,
                     )
 
-        # Promociones "Recurrente" (solo_primera_compra=False, ej. 12+1)
-        # aplican en CUALQUIER orden que cumpla la condición, no solo la
-        # primera. Bug real corregido (auditoría agosto 2026): esta
-        # evaluación vivía SOLO dentro del bloque "es_primera_compra" de
-        # arriba (el chequeo `not solo_primera_compra or es_primera_compra`
-        # era un no-op ahí, porque es_primera_compra ya era True) -- una
-        # regla marcada "Recurrente" (ej. PROMO_12_MAS_1) nunca disparaba
-        # fuera de la primerísima orden del cliente, aunque su propio
-        # nombre/documentación dice que debe aplicar en cada compra que
-        # cumpla la condición. Sin fallback industrial-2% aquí a propósito
-        # (ese es específico del incentivo de primera compra sin promos
-        # configuradas, no debe inventarse en órdenes recurrentes).
         promos_recurrentes = [
             p
             for p in promociones_ok
-            if not getattr(p, "solo_primera_compra", False)
+            if _promo_aplica_en_ciclo(p, False)
             and _vigente(p.vigencia_desde, p.vigencia_hasta, p.activo, fecha_orden)
             and _match_lista(
                 getattr(p, "listas_aplicables", "*"),
                 lista,
                 inp.valid_ves or None,
                 inp.valid_usd or None,
+            )
+            and not _excluida_por_lista(
+                getattr(p, "listas_excluidas", ""),
+                lista,
+                inp.valid_ves or None,
+                inp.valid_usd or None,
+            )
+            and _cumple_moneda_regla(p, moneda_pago_orden)
+            and _cumple_filtros_cliente_y_cartera(p, inp)
+            and ventana_pago_vigente(
+                p.ventana_pago_tipo,
+                p.ventana_pago_dias,
+                fecha_ventana_orden,
+                fecha_emision=inp.orden.fecha,
+                fecha_entrega=inp.orden.fecha_entrega,
+                dias_credito=inp.orden.dias_credito,
+                dias_tipo=p.ventana_dias_tipo,
+                feriados=inp.feriados,
             )
         ]
         if promos_recurrentes:
@@ -1561,20 +1780,44 @@ def _calcular_componentes(
         # Medido contra producción: 141 órdenes de 941 (15 %) no tienen
         # fecha de entrega, y ninguna recibe hoy descuento de contado, así
         # que quitar la guarda no mueve un peso -- cierra un hueco latente.
-        descuentos_en_ventana = [
-            r
-            for r in descuentos_ok
-            if ventana_pago_vigente(
+        descuentos_en_ventana = []
+        for r in descuentos_ok:
+            if not _cumple_filtros_cliente_y_cartera(r, inp):
+                continue
+            if not ventana_pago_vigente(
                 getattr(r, "ventana_pago_tipo", "entrega"),
                 getattr(r, "ventana_pago_dias", 3),
                 fecha_ventana,
                 fecha_emision=inp.orden.fecha,
                 fecha_entrega=inp.orden.fecha_entrega,
                 dias_credito=inp.orden.dias_credito,
-            )
-        ]
+                dias_tipo=r.ventana_dias_tipo,
+                feriados=inp.feriados,
+            ):
+                continue
+            if r.min_unidades > Decimal("0") or r.max_unidades < Decimal("999999"):
+                medido_pp = sum(
+                    (
+                        _medir_linea_en_unidad(inp, ln_pp, r.unidad_medida)
+                        for ln_pp in inp.lineas
+                        if _match_marca(r.marca, ln_pp.resolved_marca)
+                        and _match_categoria(
+                            r.categoria,
+                            ln_pp.categoria,
+                            ln_pp.presentacion,
+                            getattr(ln_pp, "subcategoria", ""),
+                        )
+                        and not _excluida_por_producto(r.productos_excluidos, ln_pp.producto)
+                    ),
+                    Decimal("0"),
+                )
+                if medido_pp < r.min_unidades or medido_pp > r.max_unidades:
+                    continue
+            descuentos_en_ventana.append(r)
 
         reglas_contado_subtotal: dict[str, Any] = {}
+        aportes_por_regla_pp: dict[str, Decimal] = {}
+        reglas_pp_map: dict[str, DescuentoMarcaCategoria] = {}
         for ln in inp.lineas:
             d = descuento_vigente(
                 descuentos_en_ventana,
@@ -1591,6 +1834,7 @@ def _calcular_componentes(
                 valid_usd=inp.valid_usd or None,
             )
             if d is not None:
+                reglas_pp_map[d.regla_id] = d
                 if (
                     regla_contado_dominante is None
                     or d.porcentaje > regla_contado_dominante.porcentaje
@@ -1601,20 +1845,19 @@ def _calcular_componentes(
                     if existente is None or d.porcentaje > existente.porcentaje:
                         reglas_contado_subtotal[d.regla_id] = d
                 else:
-                    contado_proy += _precio_linea(inp, ln, lista) * d.porcentaje
+                    aportes_por_regla_pp[d.regla_id] = aportes_por_regla_pp.get(
+                        d.regla_id, Decimal("0")
+                    ) + _precio_linea(inp, ln, lista)
+
+        for rid_pp, base_pp in aportes_por_regla_pp.items():
+            reg_pp = reglas_pp_map[rid_pp]
+            contado_proy += _calcular_aporte_monetario(reg_pp, base_pp, reg_pp.porcentaje)
 
         for regla_subtotal in reglas_contado_subtotal.values():
-            contado_proy += precio_base * regla_subtotal.porcentaje
+            contado_proy += _calcular_aporte_monetario(
+                regla_subtotal, precio_base, regla_subtotal.porcentaje
+            )
 
-        # Teórico sin abonos todavía (``ignorar_pago_previo=True``): Contado
-        # solo se proyecta MIENTRAS la ventana de pago siga vigente -- igual
-        # que Recompra, no debe mostrarse como pendiente si la ventana ya
-        # venció (aclarado por el usuario, agosto 2026: "debería ser visible
-        # mientras esté en la ventana de pago, igual que los demás que
-        # tengan ventana de pago"). Con abonos reales, ``calcular_factura``
-        # ya hace este mismo chequeo (``within_window``/``window_expired``)
-        # para decidir contado_confirmado/contado_denied -- esto solo cubre
-        # el caso teórico, ANTES de que exista ningún abono.
         if ignorar_pago_previo and not inp.abonos and inp.orden.fecha_entrega is not None:
             fin_ventana_teorico: date | None = None
             if regla_contado_dominante is not None:
@@ -1624,22 +1867,13 @@ def _calcular_componentes(
                     fecha_emision=inp.orden.fecha,
                     fecha_entrega=inp.orden.fecha_entrega,
                     dias_credito=inp.orden.dias_credito,
+                    dias_tipo=regla_contado_dominante.ventana_dias_tipo,
+                    feriados=inp.feriados,
                 )
             if fin_ventana_teorico is None:
                 fin_ventana_teorico = fin_ventana_contado(
                     inp.orden.fecha_entrega,
                     inp.engine_config.cash_window_business_days,
-                    # Bug real (auditoría de agosto 2026): acá se pasaba
-                    # ``feriados_tabla`` -- la lista de objetos ``Feriado``
-                    # -- donde va el ``frozenset[date]`` de la property
-                    # ``feriados``. ``es_dia_habil`` evalúa ``d not in
-                    # feriados``, y un ``date`` nunca es igual a un
-                    # ``Feriado``, así que los feriados se ignoraban por
-                    # completo en ESTE camino (el teórico, sin abonos): la
-                    # ventana de contado terminaba antes de tiempo y
-                    # ``contado_proy`` se ponía en cero antes de vencer de
-                    # verdad. El otro call site (ventana con abonos reales)
-                    # siempre pasó ``inp.feriados``, que es lo correcto.
                     inp.feriados,
                 )
             if inp.fecha_calculo > fin_ventana_teorico:
@@ -1678,12 +1912,12 @@ def _calcular_componentes(
         )
 
     def _match_categoria_vol(regla_categoria: str, ln: LineaOrden) -> bool:
-        return (
-            _match_categoria(regla_categoria, ln.categoria)
-            or _match_categoria(regla_categoria, ln.presentacion)
-            or _match_categoria(regla_categoria, ln.categoria_madre)
-            or _match_categoria(regla_categoria, getattr(ln, "subcategoria", ""))
-        )
+        return _match_categoria(
+            regla_categoria,
+            ln.categoria,
+            ln.presentacion,
+            getattr(ln, "subcategoria", ""),
+        ) or _match_categoria(regla_categoria, ln.categoria_madre)
 
     def _especificidad_vol(r: DescuentoVolumen) -> int:
         score = 0
@@ -1691,22 +1925,9 @@ def _calcular_componentes(
             score += 2
         if r.categoria != "*":
             score += 1
-            # Bonus: una regla apuntando a una subcategoría/presentación
-            # real (no solo la raíz Comercial/Industrial) es MÁS
-            # específica -- gana sobre una regla que solo apunta a la raíz.
             if r.categoria.strip().upper() not in ("COMERCIAL", "INDUSTRIAL"):
                 score += 1
         return score
-
-    # Historial "acumulado" -- líneas crudas (sin agrupar) de otras
-    # órdenes del cliente, cada una con la fecha de SU orden; cada regla
-    # filtra por su propio marca/categoría (mismo criterio de arriba) y
-    # por su propio dias_evaluacion más abajo.
-    historial_lineas_crudas: list[tuple[date, LineaOrden]] = [
-        (orden_hist.fecha, lh)
-        for orden_hist, lineas_hist in inp.historial_cliente_lineas
-        for lh in lineas_hist
-    ]
 
     reglas_vol_vigentes = [
         r
@@ -1718,6 +1939,24 @@ def _calcular_componentes(
             inp.valid_ves or None,
             inp.valid_usd or None,
         )
+        and not _excluida_por_lista(
+            getattr(r, "listas_excluidas", ""),
+            lista,
+            inp.valid_ves or None,
+            inp.valid_usd or None,
+        )
+        and _cumple_moneda_regla(r, moneda_pago_orden)
+        and _cumple_filtros_cliente_y_cartera(r, inp)
+        and ventana_pago_vigente(
+            r.ventana_pago_tipo,
+            r.ventana_pago_dias,
+            fecha_ventana_orden,
+            fecha_emision=inp.orden.fecha,
+            fecha_entrega=inp.orden.fecha_entrega,
+            dias_credito=inp.orden.dias_credito,
+            dias_tipo=r.ventana_dias_tipo,
+            feriados=inp.feriados,
+        )
     ]
 
     candidatas_vol: list[dict[str, Any]] = []
@@ -1727,79 +1966,102 @@ def _calcular_componentes(
             for ln in inp.lineas
             if _match_marca_vol(r.marca, ln.resolved_marca)
             and _match_categoria_vol(r.categoria, ln)
+            and not _excluida_por_producto(r.productos_excluidos, ln.producto)
         ]
         if not matching_lines:
             continue
 
-        total_litros = Decimal("0")
-        total_cajas = Decimal("0")
-        for ln in matching_lines:
-            try:
-                vol_unit = inp.price_resolver.volumen(ln.producto)
-            except Exception:
-                vol_unit = Decimal("0.0")
-            qty = _cantidad_efectiva(inp, ln)
-            total_litros += qty * vol_unit
-            total_cajas += qty
-
-        es_acumulado = str(getattr(r, "tipo_evaluacion", "orden") or "orden").lower() == "acumulado"
-        litros_eval = total_litros
-        cajas_eval = total_cajas
-        if es_acumulado and historial_lineas_crudas:
-            dias = int(getattr(r, "dias_evaluacion", 0) or 0)
-            for fecha_h, lh in historial_lineas_crudas:
-                if not (
-                    _match_marca_vol(r.marca, lh.resolved_marca)
-                    and _match_categoria_vol(r.categoria, lh)
-                ):
-                    continue
-                if dias > 0 and (fecha_orden - fecha_h).days > dias:
-                    continue
-                try:
-                    vol_unit_h = inp.price_resolver.volumen(lh.producto)
-                except Exception:
-                    vol_unit_h = Decimal("0.0")
-                litros_eval += lh.cantidad * vol_unit_h
-                cajas_eval += lh.cantidad
-
-        # El tramo sale SIEMPRE de min/max_unidades y ``unidad_medida`` dice
-        # en qué se cuenta. Antes había un segundo campo, ``litros_minimo``,
-        # con el mismo dato: el formulario escribía los dos y acá había que
-        # desempatarlos con una cascada de fallbacks -- "es regla de litros
-        # si la unidad dice LITROS, o si litros_minimo tiene algo y
-        # min_unidades no". En producción los 5 registros tenían el mismo
-        # valor en ambos, así que el duplicado solo agregaba formas de
-        # equivocarse. Ver la migración de unificación de nombres.
         unidad, _declarada = unidad_de_volumen(r)
-        if unidad == UNIDAD_LITROS:
-            if litros_eval < r.min_unidades:
-                continue
-            if r.max_unidades and r.max_unidades < 999999 and litros_eval > r.max_unidades:
-                continue
-        else:
-            val_eval = cajas_eval if cajas_eval > 0 else litros_eval
-            if val_eval < r.min_unidades:
-                continue
-            if r.max_unidades and r.max_unidades < 999999 and val_eval > r.max_unidades:
-                continue
+        val_eval = sum(
+            (_medir_linea_en_unidad(inp, ln, unidad) for ln in matching_lines),
+            Decimal("0"),
+        )
 
-        if r.porcentaje <= 0:
+        modo_eval = str(getattr(r, "tipo_evaluacion", "orden") or "orden").strip().lower()
+        if modo_eval in ("acumulado", "mes_calendario") and inp.historial_cliente_lineas:
+            dias = int(getattr(r, "dias_evaluacion", 0) or 0)
+            filtro_hist = str(r.filtro_historial or "todas").strip().lower()
+            for orden_hist, lineas_hist in inp.historial_cliente_lineas:
+                if orden_hist.fecha > fecha_orden:
+                    continue
+                if modo_eval == "mes_calendario":
+                    if (orden_hist.fecha.year, orden_hist.fecha.month) != (
+                        fecha_orden.year,
+                        fecha_orden.month,
+                    ):
+                        continue
+                elif dias > 0 and (fecha_orden - orden_hist.fecha).days > dias:
+                    continue
+                if filtro_hist == "facturadas" and not orden_hist.facturada:
+                    continue
+                if filtro_hist == "pagadas" and orden_hist.so_id not in inp.ordenes_pagadas_ids:
+                    continue
+                for lh in lineas_hist:
+                    if not (
+                        _match_marca_vol(r.marca, lh.resolved_marca)
+                        and _match_categoria_vol(r.categoria, lh)
+                        and not _excluida_por_producto(r.productos_excluidos, lh.producto)
+                    ):
+                        continue
+                    val_eval += _medir_linea_en_unidad(
+                        inp, lh, unidad, cantidad_override=max(lh.cantidad, Decimal("0"))
+                    )
+
+        if val_eval < r.min_unidades:
+            continue
+        if r.max_unidades and r.max_unidades < 999999 and val_eval > r.max_unidades:
             continue
 
-        unidad_tag = "L" if unidad == UNIDAD_LITROS else " Unid"
+        es_fijo_vol = (r.tipo_beneficio or "descuento").strip().lower() == "monto_fijo"
+        if not es_fijo_vol and r.porcentaje <= 0:
+            continue
+        if es_fijo_vol and r.monto_fijo <= 0:
+            continue
+
+        cat_desc_vol = (r.categorias_descuento or "").strip()
+        if cat_desc_vol and cat_desc_vol.upper() not in _CATEGORIAS_TODAS:
+            lineas_beneficio = [
+                ln
+                for ln in inp.lineas
+                if not _excluida_por_producto(r.productos_excluidos, ln.producto)
+                and _match_marca_vol(r.marca, ln.resolved_marca)
+                and _match_categoria(
+                    cat_desc_vol,
+                    ln.categoria,
+                    ln.presentacion,
+                    getattr(ln, "subcategoria", ""),
+                )
+            ]
+        else:
+            lineas_beneficio = matching_lines
+
+        if not lineas_beneficio and getattr(r, "aplica_a", "linea") != "subtotal":
+            continue
+
+        if unidad == UNIDAD_LITROS:
+            unidad_tag = "L"
+        elif unidad in ("USD", "DOLARES", "MONTO"):
+            unidad_tag = " USD"
+        elif unidad in ("PALETAS", "PALETA"):
+            unidad_tag = " Paletas"
+        elif unidad == "PAILAS":
+            unidad_tag = " Pailas"
+        else:
+            unidad_tag = " Unid"
         min_tag = r.min_unidades
-        tag = f"{r.marca}/{r.categoria} (>{min_tag}{unidad_tag}): {r.porcentaje * 100}%"
+        etq_v = (r.etiqueta or "").strip()
+        prefijo_v = f"{etq_v} " if etq_v else ""
+        benef_v = f"${r.monto_fijo}" if es_fijo_vol else f"{r.porcentaje * 100}%"
+        tag = f"{prefijo_v}{r.marca}/{r.categoria} (>={min_tag}{unidad_tag}): {benef_v}"
         candidatas_vol.append(
             {
                 "regla": r,
-                "lineas": matching_lines,
+                "lineas": lineas_beneficio,
                 "especificidad": _especificidad_vol(r),
                 "tag": tag,
             }
         )
 
-    # Reglas "subtotal": una sola vez por regla_id (puede matchear varias
-    # líneas vía comodines "*"), aplicada sobre precio_base COMPLETO.
     reglas_vol_subtotal: dict[str, tuple[Any, str]] = {}
     candidatas_linea = []
     for c in candidatas_vol:
@@ -1811,12 +2073,9 @@ def _calcular_componentes(
         else:
             candidatas_linea.append(c)
 
-    # Cada regla que aporta queda registrada con su id, su porcentaje y lo
-    # que puso en monto: es el desglose que pidió el usuario para poder
-    # auditar de dónde sale el descuento (caso TERA, volumen).
     componentes_vol: list[dict[str, Any]] = []
     for regla_subtotal, tag in reglas_vol_subtotal.values():
-        aporte = precio_base * regla_subtotal.porcentaje
+        aporte = _calcular_aporte_monetario(regla_subtotal, precio_base, regla_subtotal.porcentaje)
         volumen_desc += aporte
         detalles_vol.append(tag)
         componentes_vol.append(
@@ -1830,12 +2089,14 @@ def _calcular_componentes(
             }
         )
 
-    # Reglas "línea": la MÁS ESPECÍFICA gana las líneas que le hacen match;
-    # una regla más general (ej. toda "Industrial") solo cobra sobre las
-    # líneas que ninguna regla más específica ya reclamó -- evita
-    # doble-conteo cuando una regla amplia y una scoped a subcategoría/
-    # presentación matchean simultáneamente las mismas unidades.
-    candidatas_linea.sort(key=lambda c: (c["especificidad"], c["regla"].porcentaje), reverse=True)
+    def _sort_key_vol(item: dict[str, Any]) -> tuple[Any, ...]:
+        reg_item: DescuentoVolumen = item["regla"]
+        modo = (reg_item.modo_desempate or "mayor_pct").strip().lower()
+        if modo == "especificidad":
+            return (item["especificidad"], reg_item.porcentaje, reg_item.monto_fijo)
+        return (reg_item.porcentaje, reg_item.monto_fijo, item["especificidad"])
+
+    candidatas_linea.sort(key=_sort_key_vol, reverse=True)
     lineas_reclamadas: set[str] = set()
     for c in candidatas_linea:
         lineas_libres = [ln for ln in c["lineas"] if ln.linea_id not in lineas_reclamadas]
@@ -1844,7 +2105,7 @@ def _calcular_componentes(
         subt_libre = sum((_precio_linea(inp, ln, lista) for ln in lineas_libres), Decimal("0"))
         if subt_libre <= 0:
             continue
-        aporte_linea = subt_libre * c["regla"].porcentaje
+        aporte_linea = _calcular_aporte_monetario(c["regla"], subt_libre, c["regla"].porcentaje)
         volumen_desc += aporte_linea
         detalles_vol.append(c["tag"])
         componentes_vol.append(
@@ -1854,7 +2115,7 @@ def _calcular_componentes(
                 "monto": str(q2(aporte_linea)),
                 "porcentaje": str(c["regla"].porcentaje),
                 "base": str(q2(subt_libre)),
-                "alcance": f"{len(lineas_libres)} línea(s)",
+                "alcance": f"subtotal sin IVA ({len(lineas_libres)} línea(s) calificables)",
             }
         )
         lineas_reclamadas.update(ln.linea_id for ln in lineas_libres)
@@ -1864,9 +2125,6 @@ def _calcular_componentes(
             origen="volumen",
             descripcion="Dcto volumen " + ", ".join(detalles_vol),
             monto=q2(volumen_desc),
-            # Con una sola regla el id va directo; con varias, el desglose
-            # queda en componentes y el id de arriba se deja vacío para no
-            # atribuirle todo el monto a una de ellas.
             regla_id=(
                 str(componentes_vol[0]["regla_id"]) if len(componentes_vol) == 1 else ""
             ),
@@ -1880,44 +2138,84 @@ def _calcular_componentes(
             ),
             componentes=componentes_vol,
         )
-        # Volumen <-> Recompra es el único par que se resuelve aquí y no por
-        # el criterio general de "gana el de mayor valor": volumen anula la
-        # recompra siempre. Es el comportamiento con el que se validaron los
-        # montos en producción, así que se conserva tal cual; el resto de los
-        # pares se resuelve en ``calcular_factura``/``_teoricos_por_lista``.
-        if ("volumen", "recurrencia") in _pares_exclusion(inp.exclusiones):
-            pct_recompra = Decimal("0")
-            detalle_recompra = None
+        excl_vol_rec = next(
+            (
+                ex
+                for ex in inp.exclusiones
+                if ex.activo
+                and {
+                    normalizar_componente_descuento(ex.regla_tipo_a),
+                    normalizar_componente_descuento(ex.regla_tipo_b),
+                }
+                == {"volumen", "recurrencia"}
+            ),
+            None,
+        )
+        if excl_vol_rec is not None:
+            modo_vr = (excl_vol_rec.modo_resolucion or "mayor_monto").strip().lower()
+            ta_vr = normalizar_componente_descuento(excl_vol_rec.regla_tipo_a)
+            gana_rec = (modo_vr == "gana_a" and ta_vr == "recurrencia") or (
+                modo_vr == "gana_b" and ta_vr == "volumen"
+            )
+            if not gana_rec:
+                pct_recompra = Decimal("0")
+                detalle_recompra = None
 
     # (e) Descuento por Producto específico (SKU/código) -- independiente de
     # marca/categoría genérica, para promociones puntuales por producto.
     producto_desc = Decimal("0")
     detalle_producto: DescuentoAplicado | None = None
     if descuentos_producto_ok:
-        # Mismo criterio que en Contado: mixto cuenta como USD, solo el
-        # pago íntegramente en bolívares se evalúa como VES.
-        moneda_pago_prod = "USD"
-        if inp.abonos:
-            monedas_usadas_prod = {
-                pago.moneda.value
-                for _, pago in inp.abonos
-                if hasattr(pago, "moneda") and pago.moneda
-            }
-            if monedas_usadas_prod == {"VES"}:
-                moneda_pago_prod = "VES"
+        moneda_pago_prod = moneda_pago_orden
+        descuentos_producto_filtrados = []
+        for rp in descuentos_producto_ok:
+            if not _cumple_filtros_cliente_y_cartera(rp, inp):
+                continue
+            if not ventana_pago_vigente(
+                rp.ventana_pago_tipo,
+                rp.ventana_pago_dias,
+                fecha_ventana_orden,
+                fecha_emision=inp.orden.fecha,
+                fecha_entrega=inp.orden.fecha_entrega,
+                dias_credito=inp.orden.dias_credito,
+                dias_tipo=rp.ventana_dias_tipo,
+                feriados=inp.feriados,
+            ):
+                continue
+            if rp.min_unidades > Decimal("0") or rp.max_unidades < Decimal("999999"):
+                medido_pr = sum(
+                    (
+                        _medir_linea_en_unidad(inp, ln_pr, rp.unidad_medida)
+                        for ln_pr in inp.lineas
+                        if _match_marca(rp.marca, ln_pr.resolved_marca)
+                        and _match_categoria(
+                            rp.categoria,
+                            ln_pr.categoria,
+                            ln_pr.presentacion,
+                            getattr(ln_pr, "subcategoria", ""),
+                        )
+                        and not _excluida_por_producto(rp.productos_excluidos, ln_pr.producto)
+                    ),
+                    Decimal("0"),
+                )
+                if medido_pr < rp.min_unidades or medido_pr > rp.max_unidades:
+                    continue
+            descuentos_producto_filtrados.append(rp)
 
         reglas_producto_subtotal: dict[str, Any] = {}
         detalles_prod = []
         componentes_prod: list[dict[str, Any]] = []
         for ln in inp.lineas:
             d_prod = descuento_producto_vigente(
-                descuentos_producto_ok,
+                descuentos_producto_filtrados,
                 marca=ln.resolved_marca,
                 categoria=ln.categoria,
                 producto=ln.producto,
                 fecha=fecha_orden,
                 lista_precios=lista,
                 moneda_pago=moneda_pago_prod,
+                presentacion=ln.presentacion,
+                subcategoria=getattr(ln, "subcategoria", ""),
                 valid_ves=inp.valid_ves or None,
                 valid_usd=inp.valid_usd or None,
             )
@@ -1928,28 +2226,33 @@ def _calcular_componentes(
                         reglas_producto_subtotal[d_prod.regla_id] = d_prod
                 else:
                     base_ln = _precio_linea(inp, ln, lista)
-                    aporte_ln = base_ln * d_prod.porcentaje
+                    aporte_ln = _calcular_aporte_monetario(d_prod, base_ln, d_prod.porcentaje)
                     producto_desc += aporte_ln
-                    detalles_prod.append(f"{ln.producto}: {d_prod.porcentaje * 100}%")
+                    etq_pr = (d_prod.etiqueta or "").strip()
+                    lbl_pr = f"{etq_pr} {ln.producto}" if etq_pr else f"{ln.producto}"
+                    detalles_prod.append(f"{lbl_pr}: {d_prod.porcentaje * 100}%")
                     componentes_prod.append(
                         {
                             "regla_id": getattr(d_prod, "regla_id", ""),
-                            "descripcion": f"{ln.producto}",
+                            "descripcion": lbl_pr,
                             "monto": str(q2(aporte_ln)),
                             "porcentaje": str(d_prod.porcentaje),
                             "base": str(q2(base_ln)),
-                            "alcance": "línea",
+                            "alcance": "subtotal sin IVA (producto calificable)",
                         }
                     )
 
         for regla_subtotal in reglas_producto_subtotal.values():
-            aporte_sub = precio_base * regla_subtotal.porcentaje
+            aporte_sub = _calcular_aporte_monetario(
+                regla_subtotal, precio_base, regla_subtotal.porcentaje
+            )
             producto_desc += aporte_sub
-            detalles_prod.append(f"{regla_subtotal.regla_id}: {regla_subtotal.porcentaje * 100}%")
+            lbl_sub = (regla_subtotal.etiqueta or regla_subtotal.regla_id).strip()
+            detalles_prod.append(f"{lbl_sub}: {regla_subtotal.porcentaje * 100}%")
             componentes_prod.append(
                 {
                     "regla_id": regla_subtotal.regla_id,
-                    "descripcion": regla_subtotal.regla_id,
+                    "descripcion": lbl_sub,
                     "monto": str(q2(aporte_sub)),
                     "porcentaje": str(regla_subtotal.porcentaje),
                     "base": str(q2(precio_base)),
@@ -2140,11 +2443,9 @@ def _calcular_componentes(
                     # "no sé" no es "cero", así que manda el precio de lista.
                     base_brecha = precio_real_orden if precio_real_orden > 0 else precio_base
                     brecha = max(Decimal("0"), base_brecha - otros_desc_pre - pagado_en_factura)
-                    diferencial_cambiario = min(techo, brecha) * cobertura
-                    # ¿Y si el precio ya lo trae? Lo mismo, medido contra el precio de LISTA de las
-                    # líneas (sin su descuento): lo que el cliente pagó queda por debajo de la lista
-                    # por la brecha del diferencial. Si la brecha contra lo real es 0 pero contra la
-                    # lista no, el diferencial ya está en el precio.
+                    diferencial_cambiario = _aplicar_tope_regla(
+                        regla_max, min(techo, brecha) * cobertura
+                    )
                     precio_lista_lineas = sum(
                         (_cantidad_efectiva(inp, ln) * ln.precio_unitario for ln in inp.lineas),
                         Decimal("0"),
@@ -2153,18 +2454,20 @@ def _calcular_componentes(
                         brecha_lista = max(
                             Decimal("0"), precio_lista_lineas - otros_desc_pre - pagado_en_factura
                         )
-                        diferencial_en_precio = (
-                            min(precio_lista_lineas * diferencial_maximo, brecha_lista) * cobertura
+                        diferencial_en_precio = _aplicar_tope_regla(
+                            regla_max,
+                            min(precio_lista_lineas * diferencial_maximo, brecha_lista) * cobertura,
                         )
                     if diferencial_cambiario > 0:
                         pct_str = f"{diferencial_maximo * 100:.1f}%"
                         cobertura_str = (
                             f", cobertura {cobertura * 100:.0f}%" if cobertura < 1 else ""
                         )
+                        etq_dif = (regla_max.etiqueta or "Diferencial Cambiario").strip()
                         detalle_diferencial = DescuentoAplicado(
                             origen="bcv_completo",
                             descripcion=(
-                                f"Diferencial Cambiario (tope {pct_str}, "
+                                f"{etq_dif} (tope {pct_str}, "
                                 f"brecha hasta lo pagado{cobertura_str})"
                             ),
                             monto=q2(diferencial_cambiario),
@@ -2259,8 +2562,16 @@ def conceptos_descuento_teorico(
             {"concepto": comp.detalle_recompra.descripcion, "monto": comp.detalle_recompra.monto}
         )
     if valores["contado"] > 0:
+        etq_teorico_pp = (
+            (getattr(comp.regla_contado_dominante, "etiqueta", "") or "").strip()
+            if comp.regla_contado_dominante is not None
+            else ""
+        )
         conceptos.append(
-            {"concepto": "Contado por marca/categoría", "monto": q2(valores["contado"])}
+            {
+                "concepto": etq_teorico_pp or "Contado por marca/categoría",
+                "monto": q2(valores["contado"]),
+            }
         )
     if comp.detalle_volumen is not None and valores["volumen"] > 0:
         conceptos.append(
@@ -2458,6 +2769,8 @@ def calcular_factura(inp: EngineInputs) -> BandejaFacturacion:
                 fecha_emision=inp.orden.fecha,
                 fecha_entrega=inp.orden.fecha_entrega,
                 dias_credito=inp.orden.dias_credito,
+                dias_tipo=regla_dominante.ventana_dias_tipo,
+                feriados=inp.feriados,
             )
         if fin_ventana is None:
             fin_ventana = fin_ventana_contado(
@@ -2488,9 +2801,33 @@ def calcular_factura(inp: EngineInputs) -> BandejaFacturacion:
         + val_opt["producto"]
     )
     neto_optimista = comp.precio_base - descuentos_optimista - val_opt["primera_compra"]
-    liquidado_optimista = valor_pagado >= neto_optimista - _EPS
+
+    exige_total_neto_iva = (
+        comp.regla_contado_dominante is not None
+        and (getattr(comp.regla_contado_dominante, "pago_previo_moneda", "cualquiera") or "")
+        .strip()
+        .lower()
+        == "total_neto_iva"
+    )
+    if exige_total_neto_iva:
+        factor_iva_cierre = Decimal("1") + cfg.iva_rate * (
+            Decimal("1") - inp.retencion_iva_fraccion
+        )
+        objetivo_con_iva = max(Decimal("0"), neto_optimista) * factor_iva_cierre
+        pagado_ruta = (
+            valor_pagado_binance_usd(vincs)
+            if _lista_es_usd(inp, lista)
+            else valor_pagado_bcv_usd(vincs)
+        )
+        liquidado_optimista = bool(vincs) and pagado_ruta >= objetivo_con_iva - _EPS
+    else:
+        liquidado_optimista = valor_pagado >= neto_optimista - _EPS
 
     # Decisión del contado condicional (sección 4.0b).
+    # Cuando ``pago_previo_moneda == 'total_neto_iva'`` (regla de negocio de Contado y
+    # Pronto Pago acordada con dirección), el descuento en Bandeja real SOLO se otorga
+    # cuando el pago cubre el 100% del neto con descuentos + IVA dentro de la ventana;
+    # nunca se otorga como "proyectado" con abonos parciales.
     contado_confirmado = False
     contado_denied = False
     if contado_evaluable:
@@ -2499,10 +2836,26 @@ def calcular_factura(inp: EngineInputs) -> BandejaFacturacion:
         elif (liquidado_optimista and not within_window) or (
             window_expired and not liquidado_optimista
         ):
-            # Liquidó tarde, o venció la ventana sin liquidar → pasó a crédito.
             contado_denied = True
-        # else: provisional dentro de ventana, sigue proyectando contado.
-    contado_incluido = contado_evaluable and not contado_denied
+    if exige_total_neto_iva:
+        contado_incluido = contado_confirmado
+    else:
+        contado_incluido = contado_evaluable and not contado_denied
+
+    if (
+        exige_total_neto_iva
+        and not contado_incluido
+        and comp.contado_proy > 0
+        and comp.diferencial_cambiario > 0
+    ):
+        # Recalcula sin contado para que la brecha del diferencial no reste un contado no otorgado.
+        comp_sin_contado = _calcular_componentes(replace(inp, descuentos=[]), lista, pura_bcv)
+        comp = replace(
+            comp,
+            diferencial_cambiario=comp_sin_contado.diferencial_cambiario,
+            diferencial_en_precio=comp_sin_contado.diferencial_en_precio,
+            detalle_diferencial=comp_sin_contado.detalle_diferencial,
+        )
 
     # Exclusiones en el cálculo final
     contado_aplicado_base = comp.contado_proy if contado_incluido else Decimal("0")
@@ -2532,13 +2885,19 @@ def calcular_factura(inp: EngineInputs) -> BandejaFacturacion:
     if final_recompra > 0 and comp.detalle_recompra is not None:
         detalle.append(comp.detalle_recompra)
     if final_contado > 0:
+        etq_pp = (
+            (getattr(comp.regla_contado_dominante, "etiqueta", "") or "").strip()
+            if comp.regla_contado_dominante is not None
+            else ""
+        )
+        base_lbl_pp = etq_pp if etq_pp else "contado por marca/categoría"
         detalle.append(
             DescuentoAplicado(
                 regla_id=getattr(comp.regla_contado_dominante, "regla_id", "") or "",
                 porcentaje=getattr(comp.regla_contado_dominante, "porcentaje", None),
                 origen="contado",
                 descripcion=(
-                    "contado por marca/categoría"
+                    base_lbl_pp
                     + (" (confirmado)" if contado_confirmado else " (proyectado)")
                 ),
                 monto=q2(final_contado),

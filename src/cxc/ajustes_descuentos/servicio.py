@@ -12,9 +12,9 @@ from sqlalchemy import Engine, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError
 
+from cxc.db import schema as _schema
 from cxc.db.schema import (
     app_settings,
-    documentos_comerciales,
     orden_descuentos_ajustes,
     ordenes_venta,
 )
@@ -88,6 +88,46 @@ def _row_ajuste_a_dict(r: Any) -> dict[str, Any]:
     }
 
 
+def _expandir_motor_items(descuentos_motor: Sequence[Any]) -> list[dict[str, Any]]:
+    """Expande ítems compuestos (``componentes`` con varias reglas apiladas, ya sea
+    como ``list[dict]`` en memoria o como JSON string en PostgreSQL) para permitir
+    excluir individualmente una sola regla sin afectar las demás del mismo origen.
+    """
+    import json
+
+    expandidos: list[dict[str, Any]] = []
+    for raw in descuentos_motor or ():
+        comps = _attr(raw, "componentes", None)
+        if isinstance(comps, str) and comps.strip().startswith("["):
+            try:
+                comps = json.loads(comps)
+            except ValueError:
+                comps = None
+        origen_padre = str(_attr(raw, "origen", "") or "").strip()
+        if isinstance(comps, list) and len(comps) > 1:
+            for c in comps:
+                if not isinstance(c, dict):
+                    continue
+                rid_c = str(c.get("regla_id") or "").strip()
+                desc_c = str(c.get("descripcion") or rid_c or origen_padre).strip()
+                monto_c = q2(_dec(c.get("monto", 0)))
+                pct_c = c.get("porcentaje")
+                base_c = c.get("base")
+                expandidos.append(
+                    {
+                        "origen": origen_padre,
+                        "regla_id": rid_c,
+                        "descripcion": desc_c,
+                        "porcentaje": float(_dec(pct_c)) if pct_c not in (None, "") else None,
+                        "base": float(q2(_dec(base_c))) if base_c not in (None, "") else None,
+                        "monto_usd": float(monto_c),
+                    }
+                )
+        else:
+            expandidos.append(_normalizar_motor_item(raw))
+    return expandidos
+
+
 def aplicar_ajustes_a_descuentos_orden(
     descuentos_motor: Sequence[Any],
     subtotal_base_usd: Any,
@@ -102,10 +142,12 @@ def aplicar_ajustes_a_descuentos_orden(
     for aj in ajustes_activos:
         if not aj.get("activo", True):
             continue
-        acc = str(aj.get("accion") or "").upper()
+        acc = str(aj.get("accion") or aj.get("tipo_accion") or "").upper()
         if acc == ACCION_EXCLUIR_MOTOR:
             org = str(aj.get("descuento_origen") or "").strip().lower()
             rid = str(aj.get("regla_id") or "").strip().lower()
+            if ":" in org and not rid:
+                org, rid = (p.strip() for p in org.split(":", 1))
             if rid:
                 excl_exact[(org, rid)] = aj
             elif org:
@@ -118,13 +160,12 @@ def aplicar_ajustes_a_descuentos_orden(
     tot_excluido = Decimal("0")
     tot_motor_vigente = Decimal("0")
 
-    for raw in descuentos_motor or ():
-        it = _normalizar_motor_item(raw)
+    for it in _expandir_motor_items(descuentos_motor):
         monto_dec = q2(_dec(it["monto_usd"]))
         org_l = it["origen"].lower()
         rid_l = it["regla_id"].lower()
         aj_excl = excl_exact.get((org_l, rid_l)) or excl_origen.get(org_l)
-        if aj_excl is None and not org_l and rid_l:
+        if aj_excl is None and rid_l:
             aj_excl = excl_exact.get(("", rid_l))
 
         excluido = aj_excl is not None
@@ -238,11 +279,10 @@ class ServicioAjustesDescuentos:
             ).first()
             if row_o is None:
                 raise LookupError(f"Orden {so} no encontrada en ordenes_venta.")
-            if sa.inspect(conn).has_table("documentos_comerciales"):
+            docs_tbl = getattr(_schema, "documentos_comerciales", None)
+            if docs_tbl is not None and sa.inspect(conn).has_table("documentos_comerciales"):
                 row_dc = conn.execute(
-                    select(documentos_comerciales.c.documento_id).where(
-                        documentos_comerciales.c.odoo_order_name == so
-                    )
+                    select(docs_tbl.c.documento_id).where(docs_tbl.c.odoo_order_name == so)
                 ).first()
                 if row_dc is not None:
                     raise AjusteDescuentoError(

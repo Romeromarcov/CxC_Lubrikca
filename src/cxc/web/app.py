@@ -39,7 +39,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from openpyxl import Workbook
 from openpyxl.utils import get_column_letter
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import text
 
 from cxc import permisos as accesos
@@ -12618,7 +12618,12 @@ async def get_config_exclusiones():
         repo = get_repo()
         excls = repo.exclusiones()
         return [
-            {"regla_tipo_a": e.regla_tipo_a, "regla_tipo_b": e.regla_tipo_b, "activo": e.activo}
+            {
+                "regla_tipo_a": e.regla_tipo_a,
+                "regla_tipo_b": e.regla_tipo_b,
+                "activo": e.activo,
+                "modo_resolucion": getattr(e, "modo_resolucion", "mayor_monto") or "mayor_monto",
+            }
             for e in excls
         ]
     except Exception as e:
@@ -12646,6 +12651,11 @@ async def post_config_exclusiones(
 
         tipo_a = normalizar_componente_descuento(req.regla_tipo_a)
         tipo_b = normalizar_componente_descuento(req.regla_tipo_b)
+        if tipo_a == tipo_b:
+            raise HTTPException(
+                status_code=400,
+                detail="Los componentes A y B de una exclusión deben ser distintos.",
+            )
         for tipo in (tipo_a, tipo_b):
             if tipo not in COMPONENTES_DESCUENTO:
                 raise HTTPException(
@@ -12655,7 +12665,13 @@ async def post_config_exclusiones(
                         f"Válidos: {', '.join(COMPONENTES_DESCUENTO)}."
                     ),
                 )
-        rule = ExclusionRegla(regla_tipo_a=tipo_a, regla_tipo_b=tipo_b, activo=req.activo)
+        modo_res = str(getattr(req, "modo_resolucion", "mayor_monto") or "mayor_monto").strip()
+        rule = ExclusionRegla(
+            regla_tipo_a=tipo_a,
+            regla_tipo_b=tipo_b,
+            activo=req.activo,
+            modo_resolucion=modo_res,
+        )
         repo.save_exclusion(rule)
         return {"status": "success", "message": "Exclusión registrada correctamente."}
     except HTTPException:
@@ -12666,34 +12682,53 @@ async def post_config_exclusiones(
             status_code=500, detail="Error interno del servidor."
         ) from e
 
-    # NOTA: existía una ruta GET/POST /api/config/descuentos-volumen duplicada
-    # aquí (mismo path, modelo DescuentoVolumenRequest más viejo/incompleto --
-    # le faltaban min_cantidad/max_cantidad/unidad_medida). FastAPI/Starlette
-    # resuelve rutas duplicadas por ORDEN DE REGISTRO (la primera gana, no la
-    # última) -- esta era la que realmente corría en producción, y por eso
-    # esos 3 campos del formulario de Volumen se guardaban pero se
-    # descartaban en silencio. Eliminada; queda una sola definición más
-    # abajo (junto a Recompra) con el modelo completo `VolumenRequest`.
+
+@app.delete("/api/config/exclusiones")
+async def delete_config_exclusion(
+    regla_tipo_a: str,
+    regla_tipo_b: str,
+    cxc_session: str | None = Cookie(default=None),
+):
+    """Elimina un par de exclusión mutua."""
+    _exigir_permiso_app(
+        cxc_session, "sistema.recalcular", "cobranza.aprobar_pagos", "auditoria.decidir"
+    )
+    repo = get_repo()
+    from cxc.engine.discounts import normalizar_componente_descuento
+
+    ta = normalizar_componente_descuento(regla_tipo_a)
+    tb = normalizar_componente_descuento(regla_tipo_b)
+    borrada = repo.delete_exclusion(ta, tb)
+    if not borrada:
+        raise HTTPException(status_code=404, detail="Par de exclusión no encontrado.")
+    return {"status": "success", "message": "Exclusión eliminada correctamente."}
+
+
+def _fraccion_porcentaje(valor: float, es_humano: bool) -> Decimal:
+    """Convierte porcentaje a fracción decimal (0.08 = 8%).
+
+    - Si ``es_humano=True`` (enviado por el formulario maestro UI donde 8 = 8% y 1 = 1%),
+      divide siempre entre 100.
+    - Si ``es_humano=False`` (compatibilidad API con payloads en fracción 0.08),
+      divide entre 100 solo cuando el número supera 1.0 (ej. 8 -> 0.08).
+    """
+    dec = Decimal(str(valor or 0))
+    if dec <= Decimal("0"):
+        return Decimal("0")
+    if es_humano or dec > Decimal("1"):
+        return dec / Decimal("100")
+    return dec
 
 
 class ReglaUnificadaRequest(BaseModel):
-    """Una regla de descuento, de cualquier tipo, en un solo formulario.
+    """Una regla de descuento, de cualquier tipo, en un solo formulario maestro."""
 
-    Paso 4 del plan que aprobó el usuario (septiembre 2026). Antes había
-    seis formularios, uno por tabla, y cada uno ofrecía solo su propio
-    subconjunto de campos: no se podía armar, por ejemplo, un descuento por
-    producto con ventana de pago, aunque el motor lo soporta.
-
-    Los 37 campos del inventario son en realidad un núcleo común más un
-    bloque corto por tipo. Acá el núcleo va plano y lo específico viaja en
-    los campos opcionales de abajo -- el ``tipo_regla`` decide cuáles se
-    leen y a qué tabla va.
-    """
-
-    tipo_regla: str  # contado | volumen | recompra | promocion | diferencial | credito
+    # contado | volumen | recompra | promocion | producto | diferencial | credito | exclusion
+    tipo_regla: str
     regla_id: str = ""  # vacío = alta
 
-    # --- Identidad y alcance (común a todas) ---
+    # --- Dimensión 1: Identidad y alcance ---
+    etiqueta: str = ""
     descripcion: str = ""
     marca: str = "*"
     categoria: str = "*"
@@ -12702,48 +12737,67 @@ class ReglaUnificadaRequest(BaseModel):
     vigencia_hasta: str = ""
     activo: bool = True
 
-    # --- A quién aplica (común) ---
+    # --- Dimensión 2 & 4: Listas, rutas y pago ---
     listas_aplicables: str = "*"
     listas_excluidas: str = ""
     monedas_aplicables: str = "*"
     monedas_excluidas: str = ""
     requiere_pago_previo: bool = False
-    # Cuál teórico debe estar CUBIERTO por lo pagado para que la regla
-    # aplique -- "ves" | "usd" | "cualquiera" (default, septiembre 2026).
-    # Ver DescuentoProntoPago.pago_previo_moneda en models.py.
-    pago_previo_moneda: str = "cualquiera"
+    pago_previo_moneda: str = "cualquiera"  # cualquiera | ves | usd | total_neto_iva
     aplica_a: str = "linea"
-    # Ventana de pago: vive en contado y recompra, y el usuario pidió
-    # subirla al bloque común -- "en recompra también tiene una ventana de
-    # pago". Cualquier regla puede condicionarse a que el pago haya
-    # entrado a tiempo.
+
+    # --- Dimensión 5: Ventanas temporales y recompra ---
     ventana_pago_tipo: str = "no_aplica"
     ventana_pago_dias: int = Field(default=0, ge=0)
-    # "Una sola vez por cliente" vs recurrente. Hoy solo existe en
-    # promociones (``solo_primera_compra``) y por eso el motor etiqueta con
-    # origen "primera_compra" tanto la primera compra real como las promos
-    # recurrentes -- la colisión que impide distinguirlas en el desglose.
+    ventana_dias_tipo: str = "calendario"  # calendario | habiles
+    dias_max_post_pago: int = Field(default=0, ge=0)
     solo_primera_compra: bool = False
+    ciclo_cliente: str = ""  # "" | solo_primera | solo_recurrentes | todas
 
-    # --- El beneficio (según el tipo) ---
-    porcentaje: float = Field(default=0.0, ge=0, le=1, allow_inf_nan=False)
+    # --- Dimensión 3 & 6: Beneficio, tramos y evaluación ---
+    porcentaje_es_humano: bool = False
+    porcentaje: float = Field(default=0.0, ge=0, le=100, allow_inf_nan=False)
+    monto_fijo: float = Field(default=0.0, ge=0, allow_inf_nan=False)
     tipo_beneficio: str = "descuento"
     min_unidades: float = Field(default=0.0, ge=0, allow_inf_nan=False)
     max_unidades: float = Field(default=999999.0, ge=0, allow_inf_nan=False)
-    tipo_evaluacion: str = "orden"
+    tipo_evaluacion: str = "orden"  # orden | acumulado | mes_calendario
     dias_evaluacion: int = Field(default=30, ge=0)
+    filtro_historial: str = "todas"  # todas | facturadas | pagadas
+    modo_desempate: str = "mayor_pct"  # mayor_pct | especificidad
     productos: str = ""
+    productos_excluidos: str = ""
     regalo_tipo: str = "solo_uno"
+    modo_escalado: str = "fijo"  # fijo | multiplo
+    tope_unidades_regalo: float = Field(default=0.0, ge=0, allow_inf_nan=False)
     valor: float = Field(default=0.0, ge=0, allow_inf_nan=False)
     compra_minima: float = Field(default=0.0, ge=0, allow_inf_nan=False)
-    descuento_fallback: float = Field(default=0.0, ge=0, le=1, allow_inf_nan=False)
+    descuento_fallback: float = Field(default=0.0, ge=0, le=100, allow_inf_nan=False)
     categorias_aplica: str = ""
-    # Sobre qué líneas se aplica el porcentaje (vacío = todas). Distinto de
-    # ``categorias_aplica``, que es qué unidades califican para el mínimo.
     categorias_descuento: str = ""
     tipo_diferencial: str = "fijo_35_ves_usd"
-    porcentaje_fijo: float = Field(default=0.0, ge=0, le=1, allow_inf_nan=False)
+    porcentaje_fijo: float = Field(default=0.0, ge=0, le=100, allow_inf_nan=False)
     dias_credito_max: int = Field(default=30, ge=0)
+
+    # --- Dimensión 7: Cartera, segmento, topes y exclusiones ---
+    segmento_cliente: str = "*"  # * | comercial | industrial
+    exige_sin_mora: bool = False
+    exige_sin_huerfanos: bool = False
+    tope_usd: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    regla_tipo_a: str = ""
+    regla_tipo_b: str = ""
+    modo_resolucion: str = "mayor_monto"
+
+    @model_validator(mode="after")
+    def _validar_escala_porcentajes(self) -> "ReglaUnificadaRequest":
+        lim = 100.0 if self.porcentaje_es_humano else 1.0
+        if self.porcentaje > lim:
+            raise ValueError(f"porcentaje fuera de rango (máximo {lim})")
+        if self.descuento_fallback > lim:
+            raise ValueError(f"descuento_fallback fuera de rango (máximo {lim})")
+        if self.porcentaje_fijo > lim:
+            raise ValueError(f"porcentaje_fijo fuera de rango (máximo {lim})")
+        return self
 
 
 def _fecha_regla(valor: str, por_defecto: date | None) -> date | None:
@@ -12757,51 +12811,82 @@ def _fecha_regla(valor: str, por_defecto: date | None) -> date | None:
 async def post_regla_unificada(
     req: ReglaUnificadaRequest, cxc_session: str | None = Cookie(default=None)
 ):
-    """Crea o actualiza una regla de cualquier tipo desde un solo formulario.
-
-    Despacha a la tabla que corresponde según ``tipo_regla``. Los campos
-    que ese tipo no usa se ignoran -- el formulario ya los oculta, pero el
-    endpoint no confía en eso.
-    """
+    """Crea o actualiza una regla de cualquier tipo desde el formulario maestro unificado."""
     _exigir_permiso_app(
         cxc_session, "sistema.recalcular", "cobranza.aprobar_pagos", "auditoria.decidir"
     )
     try:
         repo = get_repo()
         tipo = (req.tipo_regla or "").strip().lower()
+        if tipo in ("recurrencia",):
+            tipo = "recompra"
+        elif tipo in ("primera_compra",):
+            tipo = "promocion"
+        elif tipo in ("diferencial_cambiario",):
+            tipo = "diferencial"
+
+        if tipo == "exclusion":
+            from cxc.engine.discounts import (
+                COMPONENTES_DESCUENTO,
+                normalizar_componente_descuento,
+            )
+            from cxc.models import ExclusionRegla
+
+            ta = normalizar_componente_descuento(req.regla_tipo_a)
+            tb = normalizar_componente_descuento(req.regla_tipo_b)
+            if not ta or not tb or ta == tb:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Selecciona dos componentes distintos para la exclusión mutua.",
+                )
+            for comp_n in (ta, tb):
+                if comp_n not in COMPONENTES_DESCUENTO:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Componente desconocido: '{comp_n}'. "
+                            f"Válidos: {', '.join(COMPONENTES_DESCUENTO)}."
+                        ),
+                    )
+            repo.save_exclusion(
+                ExclusionRegla(
+                    regla_tipo_a=ta,
+                    regla_tipo_b=tb,
+                    activo=bool(req.activo),
+                    modo_resolucion=(req.modo_resolucion or "mayor_monto").strip().lower(),
+                )
+            )
+            repo.invalidate_cache()
+            rid_ex = f"EXCL_{ta.upper()}_{tb.upper()}"
+            return {
+                "status": "success",
+                "regla_id": rid_ex,
+                "message": f"Exclusión {ta} <-> {tb} guardada.",
+            }
+
         rid = (req.regla_id or "").strip() or f"{tipo.upper()[:4]}_{uuid.uuid4().hex[:8].upper()}"
         desde = _fecha_regla(req.vigencia_desde, date.today()) or date.today()
         hasta = _fecha_regla(req.vigencia_hasta, None)
 
-        # Paso 0 del analisis de tramos en USD: cerrar el agujero antes de
-        # decidir si se implementa la funcion.
-        #
-        # El motor lee ``unidad_medida`` en UN solo lugar y solo pregunta si
-        # dice LITROS; todo lo demas cae a la misma rama, que compara contra
-        # un conteo de cajas. Con la unidad en USD y un tramo cargado, el
-        # motor comparaba DOLARES contra CAJAS en silencio. Hoy no muerde
-        # porque las 10 reglas con unidad USD tienen el tramo en 0-999999,
-        # pero el formulario unico permite combinarlos.
-        #
-        # Se rechaza al guardar en vez de dejarlo pasar. Cuando el tramo en
-        # dolares se implemente de verdad -- anclado al teorico USD, con la
-        # base declarada en la regla -- esta guarda se levanta.
-        _tramo_cargado = req.min_unidades > 0 or req.max_unidades < 999999
-        if (req.unidad_medida or "").strip().upper() == "USD" and _tramo_cargado:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "El tramo en USD todavía no está implementado: el motor lo "
-                    "compararía contra un conteo de cajas. Usa Unidades o Litros, "
-                    "o deja el tramo en 0 a 999999."
-                ),
-            )
+        pct_dec = _fraccion_porcentaje(req.porcentaje, req.porcentaje_es_humano)
+        fallback_dec = _fraccion_porcentaje(req.descuento_fallback, req.porcentaje_es_humano)
+        pct_fijo_dec = _fraccion_porcentaje(req.porcentaje_fijo, req.porcentaje_es_humano)
+        monto_fijo_dec = Decimal(str(req.monto_fijo or 0))
+        tope_usd_dec = Decimal(str(req.tope_usd or 0))
+        dias_tipo_norm = (req.ventana_dias_tipo or "calendario").strip().lower()
+        if dias_tipo_norm not in ("calendario", "habiles"):
+            dias_tipo_norm = "calendario"
+        prod_excl_resueltos = (
+            _resolver_productos_promo(req.productos_excluidos, repo)
+            if (req.productos_excluidos or "").strip()
+            else ""
+        )
 
         comun: dict[str, Any] = {
             "regla_id": rid,
             "marca": req.marca or "*",
             "categoria": req.categoria or "*",
-            "unidad_medida": req.unidad_medida or "UNIDADES",
+            "unidad_medida": (req.unidad_medida or "UNIDADES").strip().upper(),
             "listas_aplicables": req.listas_aplicables or "*",
             "listas_excluidas": req.listas_excluidas or "",
             "monedas_excluidas": req.monedas_excluidas or "",
@@ -12813,13 +12898,23 @@ async def post_regla_unificada(
             "aplica_a": req.aplica_a or "linea",
             "descripcion": req.descripcion or "",
             "tipo_beneficio": req.tipo_beneficio or "descuento",
+            "etiqueta": (req.etiqueta or "").strip(),
+            "ventana_dias_tipo": dias_tipo_norm,
+            "productos_excluidos": prod_excl_resueltos,
+            "segmento_cliente": (req.segmento_cliente or "*").strip(),
+            "exige_sin_mora": bool(req.exige_sin_mora),
+            "exige_sin_huerfanos": bool(req.exige_sin_huerfanos),
+            "tope_usd": tope_usd_dec,
         }
 
         if tipo == "contado":
             repo.append_descuento_pronto_pago(
                 DescuentoMarcaCategoria(
                     **comun,
-                    porcentaje=Decimal(str(req.porcentaje)),
+                    porcentaje=pct_dec,
+                    monto_fijo=monto_fijo_dec,
+                    min_unidades=Decimal(str(req.min_unidades)),
+                    max_unidades=Decimal(str(req.max_unidades)),
                     tipo_descuento=TipoDescuento.CONTADO,
                     monedas_aplicables=req.monedas_aplicables or "*",
                     ventana_pago_tipo=req.ventana_pago_tipo,
@@ -12830,71 +12925,107 @@ async def post_regla_unificada(
             repo.append_descuento_volumen(
                 DescuentoVolumen(
                     **comun,
-                    porcentaje=Decimal(str(req.porcentaje)),
+                    porcentaje=pct_dec,
+                    monto_fijo=monto_fijo_dec,
                     min_unidades=Decimal(str(req.min_unidades)),
                     max_unidades=Decimal(str(req.max_unidades)),
                     tipo_evaluacion=req.tipo_evaluacion,
                     dias_evaluacion=req.dias_evaluacion,
+                    ventana_pago_tipo=req.ventana_pago_tipo,
+                    ventana_pago_dias=req.ventana_pago_dias,
+                    monedas_aplicables=req.monedas_aplicables or "*",
+                    filtro_historial=(req.filtro_historial or "todas").strip().lower(),
+                    categorias_descuento=req.categorias_descuento or "",
+                    modo_desempate=(req.modo_desempate or "mayor_pct").strip().lower(),
                 )
             )
         elif tipo == "recompra":
             repo.append_descuento_recompra(
                 DescuentoRecompra(
                     **comun,
-                    porcentaje=Decimal(str(req.porcentaje)),
+                    porcentaje=pct_dec,
+                    monto_fijo=monto_fijo_dec,
                     min_unidades=Decimal(str(req.min_unidades)),
                     max_unidades=Decimal(str(req.max_unidades)),
                     ventana_pago_tipo=req.ventana_pago_tipo,
                     ventana_pago_dias=req.ventana_pago_dias,
-                )
-            )
-        elif tipo == "promocion":
-            repo.append_promocion_primera_compra(
-                PromocionPrimeraCompra(
-                    **comun,
-                    # Normalizado, NO en crudo. El formulario viejo lo hacia y el
-                    # unico no: al sacar los nueve formularios (393b520) se quedo
-                    # sin llamador y el bug de S00679 --`productos` guardado como
-                    # codigo de catalogo, que nunca matchea `LineaOrden.producto`,
-                    # asi que la regla no dispara nunca-- podia volver a entrar por
-                    # aca. Regresion propia del 11-sep-2026, detectada por la
-                    # guarda de funciones sin llamador.
-                    productos=_resolver_productos_promo(req.productos, repo),
-                    regalo_tipo=req.regalo_tipo,
-                    valor=Decimal(str(req.valor)),
-                    compra_minima=Decimal(str(req.compra_minima)),
-                    descuento_fallback=Decimal(str(req.descuento_fallback)),
-                    categorias_aplica=req.categorias_aplica,
-                    categorias_descuento=req.categorias_descuento,
-                    solo_primera_compra=bool(req.solo_primera_compra),
-                )
-            )
-        elif tipo == "producto":
-            # Faltaba: era la unica de las siete familias sin rama en el
-            # formulario unico. La tabla y el motor la soportan desde
-            # siempre (``descuento_producto_vigente``), solo que hoy no hay
-            # reglas cargadas en produccion.
-            repo.append_descuento_producto(
-                DescuentoProducto(
-                    **comun,
-                    porcentaje=Decimal(str(req.porcentaje)),
-                    productos=req.productos or "*",
-                    min_unidades=Decimal(str(req.min_unidades)),
-                    max_unidades=Decimal(str(req.max_unidades)),
+                    dias_max_post_pago=req.dias_max_post_pago,
                     monedas_aplicables=req.monedas_aplicables or "*",
                 )
             )
+        elif tipo == "promocion":
+            tipo_benef_pr = (req.tipo_beneficio or "producto").strip().lower()
+            if tipo_benef_pr == "descuento":
+                tipo_benef_pr = "porcentaje"
+            if tipo_benef_pr == "porcentaje":
+                raw_v = req.valor if req.valor > 0 else req.porcentaje
+                valor_promo = _fraccion_porcentaje(raw_v, req.porcentaje_es_humano)
+            elif tipo_benef_pr == "monto_fijo":
+                valor_promo = Decimal(str(req.monto_fijo if req.monto_fijo > 0 else req.valor))
+            else:
+                valor_promo = Decimal(str(req.valor if req.valor > 0 else 1))
+            ciclo_norm = (req.ciclo_cliente or "").strip().lower()
+            solo_prim = bool(req.solo_primera_compra) or ciclo_norm == "solo_primera"
+            comun_pr = {**comun, "tipo_beneficio": tipo_benef_pr}
+            repo.append_promocion_primera_compra(
+                PromocionPrimeraCompra(
+                    **comun_pr,
+                    productos=_resolver_productos_promo(req.productos, repo),
+                    regalo_tipo=req.regalo_tipo,
+                    valor=valor_promo,
+                    compra_minima=Decimal(str(req.compra_minima)),
+                    descuento_fallback=fallback_dec,
+                    categorias_aplica=req.categorias_aplica or req.categoria or "Comercial",
+                    categorias_descuento=req.categorias_descuento,
+                    solo_primera_compra=solo_prim,
+                    ciclo_cliente=ciclo_norm,
+                    modo_escalado=(req.modo_escalado or "fijo").strip().lower(),
+                    tope_unidades_regalo=Decimal(str(req.tope_unidades_regalo or 0)),
+                    ventana_pago_tipo=req.ventana_pago_tipo,
+                    ventana_pago_dias=req.ventana_pago_dias,
+                    monedas_aplicables=req.monedas_aplicables or "*",
+                )
+            )
+        elif tipo == "producto":
+            prod_norm = (
+                _resolver_productos_promo(req.productos, repo)
+                if req.productos and req.productos.strip() != "*"
+                else "*"
+            )
+            repo.append_descuento_producto(
+                DescuentoProducto(
+                    **comun,
+                    porcentaje=pct_dec,
+                    monto_fijo=monto_fijo_dec,
+                    productos=prod_norm or "*",
+                    min_unidades=Decimal(str(req.min_unidades)),
+                    max_unidades=Decimal(str(req.max_unidades)),
+                    monedas_aplicables=req.monedas_aplicables or "*",
+                    ventana_pago_tipo=req.ventana_pago_tipo,
+                    ventana_pago_dias=req.ventana_pago_dias,
+                )
+            )
         elif tipo == "diferencial":
+            comun_dif = {
+                k: v
+                for k, v in comun.items()
+                if k
+                not in (
+                    "ventana_dias_tipo",
+                    "productos_excluidos",
+                    "segmento_cliente",
+                    "exige_sin_mora",
+                    "exige_sin_huerfanos",
+                )
+            }
             repo.append_descuento_diferencial_cambiario(
                 DescuentoDiferencialCambiario(
-                    **comun,
+                    **comun_dif,
                     tipo_diferencial=req.tipo_diferencial,
-                    # Derivado, nunca elegido aparte -- el motor solo lee
-                    # tipo_diferencial y un segundo selector era una trampa.
                     tipo_calculo=(
                         "fijo" if req.tipo_diferencial == "fijo_35_ves_usd" else "variable"
                     ),
-                    porcentaje_fijo=Decimal(str(req.porcentaje_fijo)),
+                    porcentaje_fijo=pct_fijo_dec,
                     monedas_aplicables=req.monedas_aplicables or "*",
                 )
             )
@@ -12903,7 +13034,7 @@ async def post_regla_unificada(
                 {
                     "regla_id": rid,
                     "litros_minimo": str(req.min_unidades),
-                    "litros_maximo": str(req.max_unidades),
+                    "litros_maximo": str(req.max_unidades) if req.max_unidades < 999999 else "",
                     "dias_credito_max": str(req.dias_credito_max),
                     "descripcion": req.descripcion,
                     "activo": "true" if req.activo else "false",
@@ -12926,6 +13057,26 @@ async def post_regla_unificada(
 # --- Unified Discount Rules Endpoint ---
 
 
+def _campos_comunes_regla_json(r: Any) -> dict[str, Any]:
+    return {
+        "etiqueta": getattr(r, "etiqueta", "") or "",
+        "listas_excluidas": getattr(r, "listas_excluidas", "") or "",
+        "monedas_aplicables": getattr(r, "monedas_aplicables", "*") or "*",
+        "monedas_excluidas": getattr(r, "monedas_excluidas", "") or "",
+        "requiere_pago_previo": bool(getattr(r, "requiere_pago_previo", False)),
+        "pago_previo_moneda": getattr(r, "pago_previo_moneda", "cualquiera") or "cualquiera",
+        "ventana_pago_tipo": getattr(r, "ventana_pago_tipo", "no_aplica") or "no_aplica",
+        "ventana_pago_dias": int(getattr(r, "ventana_pago_dias", 0) or 0),
+        "ventana_dias_tipo": getattr(r, "ventana_dias_tipo", "calendario") or "calendario",
+        "monto_fijo": float(getattr(r, "monto_fijo", 0) or 0),
+        "productos_excluidos": getattr(r, "productos_excluidos", "") or "",
+        "segmento_cliente": getattr(r, "segmento_cliente", "*") or "*",
+        "exige_sin_mora": bool(getattr(r, "exige_sin_mora", False)),
+        "exige_sin_huerfanos": bool(getattr(r, "exige_sin_huerfanos", False)),
+        "tope_usd": float(getattr(r, "tope_usd", 0) or 0),
+    }
+
+
 @app.get("/api/reglas-descuento")
 async def get_todas_reglas_descuento():
     try:
@@ -12937,9 +13088,10 @@ async def get_todas_reglas_descuento():
         for r in repo.descuentos_recompra():
             todas.append(
                 {
+                    **_campos_comunes_regla_json(r),
                     "tabla": "DescuentosRecompra",
                     "tipo_regla": "recurrencia",
-                    "tipo_nombre": "Recompra / Recurrencia",
+                    "tipo_nombre": getattr(r, "etiqueta", "") or "Recompra / Recurrencia",
                     "regla_id": r.regla_id,
                     "marca": getattr(r, "marca", "GLOBAL OIL"),
                     "categoria": getattr(r, "categoria", "CAJA"),
@@ -12951,9 +13103,11 @@ async def get_todas_reglas_descuento():
                     "listas_aplicables": getattr(r, "listas_aplicables", "*"),
                     "vigencia_desde": r.vigencia_desde.isoformat() if r.vigencia_desde else None,
                     "vigencia_hasta": r.vigencia_hasta.isoformat() if r.vigencia_hasta else None,
+                    "dias_max_post_pago": int(getattr(r, "dias_max_post_pago", 0) or 0),
                     "campos_especiales": {
                         "ventana_pago_tipo": getattr(r, "ventana_pago_tipo", "vencimiento"),
                         "ventana_pago_dias": getattr(r, "ventana_pago_dias", 3),
+                        "dias_max_post_pago": int(getattr(r, "dias_max_post_pago", 0) or 0),
                     },
                     "activo": r.activo,
                     "aplica_a": getattr(r, "aplica_a", "linea"),
@@ -12961,13 +13115,19 @@ async def get_todas_reglas_descuento():
                 }
             )
 
-        # 2. Pronto Pago
+        # 2. Pronto Pago / Contado
         for r in repo.descuentos_marca_categoria():
+            etq_pp = getattr(r, "etiqueta", "") or (
+                "Contado"
+                if getattr(r, "ventana_pago_tipo", "entrega") == "entrega"
+                else "Pronto Pago"
+            )
             todas.append(
                 {
+                    **_campos_comunes_regla_json(r),
                     "tabla": "DescuentosProntoPago",
                     "tipo_regla": "contado",
-                    "tipo_nombre": "Pronto Pago / Contado",
+                    "tipo_nombre": etq_pp,
                     "regla_id": r.regla_id,
                     "marca": r.marca,
                     "categoria": r.categoria,
@@ -12980,7 +13140,7 @@ async def get_todas_reglas_descuento():
                     "vigencia_desde": r.vigencia_desde.isoformat() if r.vigencia_desde else None,
                     "vigencia_hasta": r.vigencia_hasta.isoformat() if r.vigencia_hasta else None,
                     "campos_especiales": {
-                        "ventana_pago_tipo": getattr(r, "ventana_pago_tipo", "vencimiento"),
+                        "ventana_pago_tipo": getattr(r, "ventana_pago_tipo", "entrega"),
                         "ventana_pago_dias": getattr(r, "ventana_pago_dias", 3),
                         "monedas_aplicables": r.monedas_aplicables,
                     },
@@ -12992,38 +13152,36 @@ async def get_todas_reglas_descuento():
 
         # 3. Volumen
         for r in repo.descuentos_volumen():
-            # El tramo sale SIEMPRE de `min_unidades`: la cascada que caia a
-            # `litros_minimo` era de antes de la migracion de unificacion de nombres,
-            # que elimino ese campo de `DescuentoVolumen`. La linea
-            # `float(r.litros_minimo)` era un AttributeError que el `except Exception`
-            # de esta funcion convertia en **500** -- una sola regla de volumen con la
-            # unidad vacia dejaba en blanco la pantalla de reglas entera, no solo esa
-            # fila. El motor ya habia sacado la cascada; esta pantalla no.
-            # Ver `engine/discounts.unidad_de_volumen`.
             min_q = r.min_unidades
             u_med, unidad_declarada = unidad_de_volumen(r)
             todas.append(
                 {
+                    **_campos_comunes_regla_json(r),
                     "tabla": "DescuentosVolumen",
                     "tipo_regla": "volumen",
-                    # False = la unidad NO estaba en el dato, y es la que el motor usa
-                    # de todos modos. "10" en litros y "10" en cajas no son el mismo
-                    # tramo, asi que quien mire la regla tiene que saber si se infirio.
                     "unidad_declarada": unidad_declarada,
-                    "tipo_nombre": "Descuento por Volumen",
+                    "tipo_nombre": getattr(r, "etiqueta", "") or "Descuento por Volumen",
                     "regla_id": r.regla_id,
                     "marca": r.marca,
                     "categoria": r.categoria,
                     "min_unidades": float(min_q),
                     "max_unidades": float(getattr(r, "max_unidades", 999999)),
                     "unidad_medida": u_med,
+                    "tipo_beneficio": getattr(r, "tipo_beneficio", "descuento"),
                     "porcentaje": float(r.porcentaje),
                     "listas_aplicables": r.listas_aplicables,
                     "vigencia_desde": r.vigencia_desde.isoformat() if r.vigencia_desde else None,
                     "vigencia_hasta": r.vigencia_hasta.isoformat() if r.vigencia_hasta else None,
+                    "tipo_evaluacion": r.tipo_evaluacion,
+                    "dias_evaluacion": r.dias_evaluacion,
+                    "filtro_historial": getattr(r, "filtro_historial", "todas") or "todas",
+                    "categorias_descuento": getattr(r, "categorias_descuento", "") or "",
+                    "modo_desempate": getattr(r, "modo_desempate", "mayor_pct") or "mayor_pct",
                     "campos_especiales": {
                         "tipo_evaluacion": r.tipo_evaluacion,
                         "dias_evaluacion": r.dias_evaluacion,
+                        "filtro_historial": getattr(r, "filtro_historial", "todas") or "todas",
+                        "modo_desempate": getattr(r, "modo_desempate", "mayor_pct") or "mayor_pct",
                     },
                     "activo": r.activo,
                     "aplica_a": getattr(r, "aplica_a", "linea"),
@@ -13031,34 +13189,46 @@ async def get_todas_reglas_descuento():
                 }
             )
 
-        # 4. Primera Compra
+        # 4. Primera Compra / Promoción
         for r in repo.promociones_primera_compra():
             todas.append(
                 {
+                    **_campos_comunes_regla_json(r),
                     "tabla": "PromocionPrimeraCompra",
                     "tipo_regla": "primera_compra",
-                    "tipo_nombre": "Promoción Primera Compra",
+                    "tipo_nombre": getattr(r, "etiqueta", "") or "Promoción Primera Compra",
                     "regla_id": r.regla_id,
                     "marca": getattr(r, "marca", "GLOBAL OIL"),
                     "categoria": getattr(
                         r, "categoria", getattr(r, "categorias_aplica", "Comercial")
                     ),
-                    "min_unidades": float(
-                        getattr(r, "min_unidades", getattr(r, "compra_minima", 3))
-                    ),
+                    "min_unidades": float(getattr(r, "compra_minima", 3)),
+                    "compra_minima": float(getattr(r, "compra_minima", 3)),
                     "max_unidades": float(getattr(r, "max_unidades", 999999)),
                     "unidad_medida": getattr(r, "unidad_medida", "CAJAS"),
                     "tipo_beneficio": r.tipo_beneficio,
+                    "valor": float(r.valor),
                     "porcentaje": float(r.valor)
                     if r.tipo_beneficio == "porcentaje"
                     else float(getattr(r, "descuento_fallback", 0.02)),
+                    "descuento_fallback": float(getattr(r, "descuento_fallback", 0)),
+                    "productos": r.productos,
+                    "regalo_tipo": r.regalo_tipo,
+                    "categorias_aplica": getattr(r, "categorias_aplica", "Comercial"),
+                    "categorias_descuento": getattr(r, "categorias_descuento", "") or "",
+                    "solo_primera_compra": bool(getattr(r, "solo_primera_compra", False)),
+                    "ciclo_cliente": getattr(r, "ciclo_cliente", "") or "",
+                    "modo_escalado": getattr(r, "modo_escalado", "fijo") or "fijo",
+                    "tope_unidades_regalo": float(getattr(r, "tope_unidades_regalo", 0) or 0),
                     "listas_aplicables": getattr(r, "listas_aplicables", "*"),
                     "vigencia_desde": r.vigencia_desde.isoformat() if r.vigencia_desde else None,
                     "vigencia_hasta": r.vigencia_hasta.isoformat() if r.vigencia_hasta else None,
                     "campos_especiales": {
                         "productos": r.productos,
                         "regalo_tipo": r.regalo_tipo,
+                        "modo_escalado": getattr(r, "modo_escalado", "fijo") or "fijo",
                         "descuento_fallback": float(getattr(r, "descuento_fallback", 0)),
+                        "solo_primera_compra": bool(getattr(r, "solo_primera_compra", False)),
                     },
                     "activo": r.activo,
                     "aplica_a": getattr(r, "aplica_a", "linea"),
@@ -13070,10 +13240,12 @@ async def get_todas_reglas_descuento():
         for r in repo.descuentos_producto():
             todas.append(
                 {
+                    **_campos_comunes_regla_json(r),
                     "tabla": "DescuentosProducto",
                     "tipo_regla": "producto",
-                    "tipo_nombre": "Promoción por Producto",
+                    "tipo_nombre": getattr(r, "etiqueta", "") or "Promoción por Producto",
                     "regla_id": r.regla_id,
+                    "productos": r.productos,
                     "marca": r.marca,
                     "categoria": r.categoria,
                     "min_unidades": float(getattr(r, "min_unidades", 0)),
@@ -13098,9 +13270,10 @@ async def get_todas_reglas_descuento():
         for r in repo.descuentos_diferencial_cambiario():
             todas.append(
                 {
+                    **_campos_comunes_regla_json(r),
                     "tabla": "DescuentosDiferencialCambiario",
                     "tipo_regla": "diferencial_cambiario",
-                    "tipo_nombre": "Diferencial Cambiario",
+                    "tipo_nombre": getattr(r, "etiqueta", "") or "Diferencial Cambiario",
                     "regla_id": r.regla_id,
                     "marca": getattr(r, "marca", "*"),
                     "categoria": getattr(r, "categoria", "*"),
@@ -13109,6 +13282,8 @@ async def get_todas_reglas_descuento():
                     "unidad_medida": getattr(r, "unidad_medida", "USD"),
                     "tipo_beneficio": getattr(r, "tipo_beneficio", "descuento"),
                     "porcentaje": float(r.porcentaje_fijo),
+                    "porcentaje_fijo": float(r.porcentaje_fijo),
+                    "tipo_diferencial": r.tipo_diferencial,
                     "listas_aplicables": r.listas_aplicables,
                     "vigencia_desde": r.vigencia_desde.isoformat() if r.vigencia_desde else None,
                     "vigencia_hasta": r.vigencia_hasta.isoformat() if r.vigencia_hasta else None,

@@ -306,6 +306,16 @@ descuentos_pronto_pago = Table(
     Column("pago_previo_moneda", String, nullable=False, server_default="cualquiera"),
     Column("aplica_a", String, nullable=False, server_default="linea"),
     Column("descripcion", Text, nullable=False, server_default=""),
+    Column("min_unidades", MONEY, nullable=False, server_default="0"),
+    Column("max_unidades", MONEY, nullable=False, server_default="999999"),
+    Column("monto_fijo", MONEY, nullable=False, server_default="0"),
+    Column("etiqueta", String, nullable=False, server_default=""),
+    Column("ventana_dias_tipo", String, nullable=False, server_default="calendario"),
+    Column("productos_excluidos", String, nullable=False, server_default=""),
+    Column("segmento_cliente", String, nullable=False, server_default="*"),
+    Column("exige_sin_mora", Boolean, nullable=False, server_default="false"),
+    Column("exige_sin_huerfanos", Boolean, nullable=False, server_default="false"),
+    Column("tope_usd", MONEY, nullable=False, server_default="0"),
 )
 
 # --- 3.7_vol DescuentosVolumen (config) --------------------------------------
@@ -345,6 +355,20 @@ descuentos_volumen = Table(
     Column("pago_previo_moneda", String, nullable=False, server_default="cualquiera"),
     Column("aplica_a", String, nullable=False, server_default="linea"),
     Column("descripcion", Text, nullable=False, server_default=""),
+    Column("monto_fijo", MONEY, nullable=False, server_default="0"),
+    Column("etiqueta", String, nullable=False, server_default=""),
+    Column("ventana_pago_tipo", String, nullable=False, server_default="no_aplica"),
+    Column("ventana_pago_dias", Integer, nullable=False, server_default="0"),
+    Column("ventana_dias_tipo", String, nullable=False, server_default="calendario"),
+    Column("monedas_aplicables", String, nullable=False, server_default="*"),
+    Column("filtro_historial", String, nullable=False, server_default="todas"),
+    Column("categorias_descuento", String, nullable=False, server_default=""),
+    Column("modo_desempate", String, nullable=False, server_default="mayor_pct"),
+    Column("productos_excluidos", String, nullable=False, server_default=""),
+    Column("segmento_cliente", String, nullable=False, server_default="*"),
+    Column("exige_sin_mora", Boolean, nullable=False, server_default="false"),
+    Column("exige_sin_huerfanos", Boolean, nullable=False, server_default="false"),
+    Column("tope_usd", MONEY, nullable=False, server_default="0"),
 )
 
 # --- 3.7c PromocionPrimeraCompra (config) ------------------------------------
@@ -398,6 +422,19 @@ promocion_primera_compra = Table(
     Column("pago_previo_moneda", String, nullable=False, server_default="cualquiera"),
     Column("aplica_a", String, nullable=False, server_default="linea"),
     Column("descripcion", Text, nullable=False, server_default=""),
+    Column("etiqueta", String, nullable=False, server_default=""),
+    Column("ciclo_cliente", String, nullable=False, server_default=""),
+    Column("modo_escalado", String, nullable=False, server_default="fijo"),
+    Column("tope_unidades_regalo", MONEY, nullable=False, server_default="0"),
+    Column("ventana_pago_tipo", String, nullable=False, server_default="no_aplica"),
+    Column("ventana_pago_dias", Integer, nullable=False, server_default="0"),
+    Column("ventana_dias_tipo", String, nullable=False, server_default="calendario"),
+    Column("monedas_aplicables", String, nullable=False, server_default="*"),
+    Column("productos_excluidos", String, nullable=False, server_default=""),
+    Column("segmento_cliente", String, nullable=False, server_default="*"),
+    Column("exige_sin_mora", Boolean, nullable=False, server_default="false"),
+    Column("exige_sin_huerfanos", Boolean, nullable=False, server_default="false"),
+    Column("tope_usd", MONEY, nullable=False, server_default="0"),
 )
 
 # --- 3.7d DescuentoRecompra (config) -----------------------------------------
@@ -439,6 +476,16 @@ descuentos_recompra = Table(
     Column("descripcion", Text, nullable=False, server_default=""),
     Column("ventana_pago_tipo", String, nullable=False, server_default="vencimiento"),
     Column("ventana_pago_dias", Integer, nullable=False, server_default="3"),
+    Column("monto_fijo", MONEY, nullable=False, server_default="0"),
+    Column("etiqueta", String, nullable=False, server_default=""),
+    Column("ventana_dias_tipo", String, nullable=False, server_default="calendario"),
+    Column("dias_max_post_pago", Integer, nullable=False, server_default="0"),
+    Column("monedas_aplicables", String, nullable=False, server_default="*"),
+    Column("productos_excluidos", String, nullable=False, server_default=""),
+    Column("segmento_cliente", String, nullable=False, server_default="*"),
+    Column("exige_sin_mora", Boolean, nullable=False, server_default="false"),
+    Column("exige_sin_huerfanos", Boolean, nullable=False, server_default="false"),
+    Column("tope_usd", MONEY, nullable=False, server_default="0"),
 )
 
 # --- 3.7e DescuentoProducto (config) -----------------------------------------
@@ -476,6 +523,16 @@ descuentos_producto = Table(
     Column("pago_previo_moneda", String, nullable=False, server_default="cualquiera"),
     Column("aplica_a", String, nullable=False, server_default="linea"),
     Column("descripcion", Text, nullable=False, server_default=""),
+    Column("monto_fijo", MONEY, nullable=False, server_default="0"),
+    Column("etiqueta", String, nullable=False, server_default=""),
+    Column("ventana_pago_tipo", String, nullable=False, server_default="no_aplica"),
+    Column("ventana_pago_dias", Integer, nullable=False, server_default="0"),
+    Column("ventana_dias_tipo", String, nullable=False, server_default="calendario"),
+    Column("productos_excluidos", String, nullable=False, server_default=""),
+    Column("segmento_cliente", String, nullable=False, server_default="*"),
+    Column("exige_sin_mora", Boolean, nullable=False, server_default="false"),
+    Column("exige_sin_huerfanos", Boolean, nullable=False, server_default="false"),
+    Column("tope_usd", MONEY, nullable=False, server_default="0"),
 )
 
 # --- 3.7f DescuentoDiferencialCambiario (config) -----------------------------
@@ -515,6 +572,8 @@ descuentos_diferencial_cambiario = Table(
     Column("pago_previo_moneda", String, nullable=False, server_default="cualquiera"),
     Column("aplica_a", String, nullable=False, server_default="linea"),
     Column("descripcion", Text, nullable=False, server_default=""),
+    Column("etiqueta", String, nullable=False, server_default=""),
+    Column("tope_usd", MONEY, nullable=False, server_default="0"),
 )
 
 # --- 3.8 ReglasRecurrencia (config, effective dating, sin id natural) -------
@@ -683,6 +742,7 @@ exclusiones = Table(
     Column("regla_tipo_a", String, nullable=False),
     Column("regla_tipo_b", String, nullable=False),
     Column("activo", Boolean, nullable=False, server_default="true"),
+    Column("modo_resolucion", String, nullable=False, server_default="mayor_monto"),
     UniqueConstraint("regla_tipo_a", "regla_tipo_b", name="uq_exclusiones_par"),
 )
 

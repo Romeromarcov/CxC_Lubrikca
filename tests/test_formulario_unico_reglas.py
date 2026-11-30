@@ -142,16 +142,9 @@ def test_una_fecha_invalida_no_revienta() -> None:
     assert res.status_code == 200
 
 
-def test_el_tramo_en_usd_se_rechaza_en_vez_de_comparar_dolares_contra_cajas() -> None:
-    """Paso 0 del análisis de tramos en USD.
-
-    El motor lee ``unidad_medida`` en un solo lugar y solo pregunta si dice
-    LITROS; todo lo demás cae a la rama que compara contra un conteo de
-    cajas. Con la unidad en USD y un tramo cargado, comparaba DÓLARES
-    contra CAJAS en silencio. Hoy no muerde porque las 10 reglas con unidad
-    USD tienen el tramo en 0-999999, pero el formulario único permite
-    combinarlos.
-    """
+def test_el_tramo_en_usd_se_acepta_en_el_formulario_parametrizable() -> None:
+    """Con _medir_linea_en_unidad cableado para USD sobre lista USD sin IVA,
+    el formulario maestro acepta tramos en USD (min_unidades / max_unidades)."""
     client, repo = _cliente_y_repo()
     with patch("cxc.web.app.get_repo", return_value=repo):
         res = client.post(
@@ -162,11 +155,72 @@ def test_el_tramo_en_usd_se_rechaza_en_vez_de_comparar_dolares_contra_cajas() ->
                 "unidad_medida": "USD",
                 "min_unidades": 2000,
                 "max_unidades": 5000,
+                "porcentaje": 8,
+                "porcentaje_es_humano": True,
             },
         )
-    assert res.status_code == 400
-    assert "USD" in res.text
-    assert not repo.append_descuento_volumen.called
+    assert res.status_code == 200, res.text
+    regla = repo.append_descuento_volumen.call_args[0][0]
+    assert regla.unidad_medida == "USD"
+    assert float(regla.min_unidades) == 2000.0
+    assert float(regla.max_unidades) == 5000.0
+    assert float(regla.porcentaje) == 0.08
+
+
+def test_porcentaje_humano_convierte_y_modo_fraccion_se_respeta() -> None:
+    """porcentaje_es_humano=True divide entre 100 incluso para 1% (=0.01);
+    porcentaje_es_humano=False preserva compatibilidad con fracción 0.08."""
+    client, repo = _cliente_y_repo()
+    with patch("cxc.web.app.get_repo", return_value=repo):
+        res_h = client.post(
+            "/api/config/regla",
+            json={**_BASE, "tipo_regla": "contado", "porcentaje": 1, "porcentaje_es_humano": True},
+        )
+        res_f = client.post(
+            "/api/config/regla",
+            json={
+                **_BASE,
+                "tipo_regla": "contado",
+                "porcentaje": 0.08,
+                "porcentaje_es_humano": False,
+            },
+        )
+    assert res_h.status_code == 200
+    assert res_f.status_code == 200
+    r_h = repo.append_descuento_pronto_pago.call_args_list[0][0][0]
+    r_f = repo.append_descuento_pronto_pago.call_args_list[1][0][0]
+    assert float(r_h.porcentaje) == 0.01
+    assert float(r_f.porcentaje) == 0.08
+
+
+def test_crear_y_eliminar_exclusion_desde_endpoint_maestro() -> None:
+    client, repo = _cliente_y_repo()
+    repo.save_exclusion.return_value = MagicMock(id=42)
+    repo.delete_exclusion.return_value = True
+    admin_user = {"id": 1, "email": "admin@lubrikca.com", "rol": "admin", "permisos": ["*"]}
+    with (
+        patch("cxc.web.app.get_repo", return_value=repo),
+        patch("cxc.web.app.get_current_user_from_cookie", return_value=admin_user),
+    ):
+        res = client.post(
+            "/api/config/regla",
+            json={
+                "tipo_regla": "exclusion",
+                "regla_tipo_a": "volumen",
+                "regla_tipo_b": "recurrencia",
+                "modo_resolucion": "gana_a",
+                "activo": True,
+            },
+        )
+        res_del = client.delete(
+            "/api/config/exclusiones?regla_tipo_a=volumen&regla_tipo_b=recurrencia"
+        )
+    assert res.status_code == 200, res.text
+    assert repo.save_exclusion.called
+    excl = repo.save_exclusion.call_args[0][0]
+    assert excl.modo_resolucion == "gana_a"
+    assert res_del.status_code == 200, res_del.text
+    repo.delete_exclusion.assert_called_once_with("volumen", "recurrencia")
 
 
 def test_la_unidad_usd_sin_tramo_sigue_permitida() -> None:

@@ -19,7 +19,15 @@ from cxc.permisos import tiene
 
 router = APIRouter()
 
-PERMISOS_VER_AJUSTES = ("facturacion", "auditoria", "configuracion")
+PERMISOS_VER_AJUSTES = ("facturacion", "auditoria", "configuracion", "ventas")
+PERMISOS_EXCLUIR_MOTOR = (
+    "ventas",
+    "facturacion",
+    "auditoria.decidir",
+    "cobranza.aprobar_pagos",
+    "ventas.aprobar_pedidos",
+    "sistema.recalcular",
+)
 PERMISOS_EDITAR_AJUSTES = (
     "auditoria.decidir",
     "cobranza.aprobar_pagos",
@@ -193,7 +201,7 @@ def excluir_regla_motor_orden(
 ) -> JSONResponse:
     from cxc.web.app import get_repo
 
-    user = _usuario_ajustes(cxc_session, *PERMISOS_EDITAR_AJUSTES)
+    user = _usuario_ajustes(cxc_session, *PERMISOS_EXCLUIR_MOTOR)
     try:
         ajuste = srv.excluir_descuento_motor(
             so_id=so_id,
@@ -253,7 +261,14 @@ def anular_ajuste_descuento_orden(
 ) -> dict[str, Any]:
     from cxc.web.app import get_repo
 
-    user = _usuario_ajustes(cxc_session, *PERMISOS_EDITAR_AJUSTES)
+    existentes = srv.listar_por_so(so_id, solo_activos=False)
+    objetivo = next((a for a in existentes if int(a.get("ajuste_id") or 0) == ajuste_id), None)
+    permisos_req = (
+        PERMISOS_EXCLUIR_MOTOR
+        if objetivo is not None and str(objetivo.get("accion") or "").upper() == "EXCLUIR_MOTOR"
+        else PERMISOS_EDITAR_AJUSTES
+    )
+    user = _usuario_ajustes(cxc_session, *permisos_req)
     try:
         ajuste = srv.anular_ajuste(so_id=so_id, ajuste_id=ajuste_id, actor=_actor_ajustes(user))
     except AjusteDescuentoDeshabilitado as exc:

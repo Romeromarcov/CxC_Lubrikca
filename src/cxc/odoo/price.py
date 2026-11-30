@@ -127,9 +127,11 @@ class OdooPriceResolver(PriceResolver):  # pragma: no cover - red externa (Odoo)
         pricelist_ids: dict[str, int],
         fallback_pricelist_ids: list[int] | None = None,
         fallback_ficha: FallbackFichaConfig | None = None,
+        paletas_por_producto: dict[str, Decimal] | None = None,
     ) -> None:
         self._execute = execute
         self._pricelist_ids = pricelist_ids
+        self._paletas_por_producto = dict(paletas_por_producto or {})
         # Pedido explícito del usuario (agosto 2026): si se provee, el
         # fallback va DIRECTO a la ficha del producto con las reglas de
         # FallbackFichaConfig -- reemplaza el paso de "probar otras
@@ -395,3 +397,6 @@ class OdooPriceResolver(PriceResolver):  # pragma: no cover - red externa (Odoo)
         self._cache[clave] = vol
         _SHARED_VOLUMEN_CACHE[producto] = (vol, time.time())
         return vol
+
+    def unidades_por_paleta(self, producto: str) -> Decimal:
+        return self._paletas_por_producto.get(str(producto).strip(), Decimal("0"))

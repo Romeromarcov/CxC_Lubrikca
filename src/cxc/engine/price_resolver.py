@@ -22,6 +22,10 @@ class PriceResolver(ABC):
     def volumen(self, producto: str) -> Decimal:
         """Volumen en litros del producto template."""
 
+    def unidades_por_paleta(self, producto: str) -> Decimal:
+        """Unidades que conforman una paleta del producto (0 si no tiene empaque Paleta)."""
+        return Decimal("0")
+
     def fue_fallback(self, producto: str, lista: str) -> bool:
         """True si el último ``precio()`` resuelto para (producto, lista)
 
@@ -41,10 +45,14 @@ class DictPriceResolver(PriceResolver):
     """Resolver en memoria — ``{(producto, lista): precio}``."""
 
     def __init__(
-        self, precios: dict[tuple[str, str], Decimal], volumenes: dict[str, Decimal] | None = None
+        self,
+        precios: dict[tuple[str, str], Decimal],
+        volumenes: dict[str, Decimal] | None = None,
+        paletas: dict[str, Decimal] | None = None,
     ) -> None:
         self._precios = dict(precios)
         self._volumenes = dict(volumenes or {})
+        self._paletas = dict(paletas or {})
 
     def precio(self, producto: str, lista: str, fecha: date | None = None) -> Decimal:
         try:
@@ -55,8 +63,14 @@ class DictPriceResolver(PriceResolver):
     def volumen(self, producto: str) -> Decimal:
         return self._volumenes.get(producto, Decimal("0"))
 
+    def unidades_por_paleta(self, producto: str) -> Decimal:
+        return self._paletas.get(producto, Decimal("0"))
+
     def set_precio(self, producto: str, lista: str, precio: Decimal) -> None:
         self._precios[(producto, lista)] = precio
 
     def set_volumen(self, producto: str, vol: Decimal) -> None:
         self._volumenes[producto] = vol
+
+    def set_unidades_por_paleta(self, producto: str, unidades: Decimal) -> None:
+        self._paletas[producto] = unidades

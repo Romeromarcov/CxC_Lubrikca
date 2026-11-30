@@ -3839,17 +3839,17 @@ document.addEventListener("DOMContentLoaded", () => {
         
         let beneficioText = "";
         if (r.tipo_beneficio === "producto" || r.tipo_beneficio === "obsequio") {
-            beneficioText = `🎁 Obsequio (${r.productos || r.campos_especiales?.productos || 'Producto'})`;
+            const escTxt = r.modo_escalado === "multiplo" ? ` × múltiplo` : "";
+            beneficioText = `🎁 Obsequio (${r.productos || r.campos_especiales?.productos || 'Producto'}${escTxt})`;
+        } else if (r.tipo_beneficio === "monto_fijo") {
+            const mf = parseFloat(r.monto_fijo || r.valor || 0).toFixed(2);
+            beneficioText = `💵 $${mf} USD`;
         } else {
             const val = r.porcentaje !== undefined ? r.porcentaje : (r.porcentaje_fijo !== undefined ? r.porcentaje_fijo : (r.valor !== undefined ? r.valor : 0));
             const pctVal = (parseFloat(val || 0) * 100).toFixed(2);
             beneficioText = `💲 ${pctVal}%`;
         }
 
-        // min_cajas/max_cajas se unificaron en min_unidades/max_unidades
-        // (migración c9e1f2a3b4d5). Quedan litros_minimo y compra_minima como
-        // respaldo: volumen conserva el primero y primera compra usa el
-        // segundo como su criterio real.
         const minQ = r.min_unidades !== undefined ? r.min_unidades : (r.litros_minimo !== undefined ? r.litros_minimo : (r.compra_minima !== undefined ? r.compra_minima : 0));
         const maxQ = r.max_unidades !== undefined ? r.max_unidades : 999999;
         const tramoText = (maxQ >= 99999) ? `>= ${minQ}` : `${minQ} a ${maxQ}`;
@@ -3857,18 +3857,38 @@ document.addEventListener("DOMContentLoaded", () => {
         const rawListasStd = (r.listas_aplicables !== undefined && r.listas_aplicables !== null && String(r.listas_aplicables).trim() !== "" && String(r.listas_aplicables) !== "undefined")
             ? String(r.listas_aplicables)
             : "*";
-        const listasText = formatListasDisplay(rawListasStd);
+        const listasText = formatListasDisplay(rawListasStd) + (r.listas_excluidas ? ` (sin ${r.listas_excluidas})` : "");
 
         let espArr = [];
         const VENTANA_PAGO_LABELS = { entrega: "Entrega", emision: "Emisión", vencimiento: "Vencimiento", no_aplica: "No aplica" };
-        if (r.ventana_pago_tipo && r.ventana_pago_tipo !== "no_aplica") {
-            espArr.push(`Ventana Pago: ${VENTANA_PAGO_LABELS[r.ventana_pago_tipo] || r.ventana_pago_tipo} +${r.ventana_pago_dias || 0}d`);
+        const vTipo = r.ventana_pago_tipo || r.campos_especiales?.ventana_pago_tipo;
+        const vDias = r.ventana_pago_dias ?? r.campos_especiales?.ventana_pago_dias ?? 0;
+        if (vTipo && vTipo !== "no_aplica") {
+            const dTipo = r.ventana_dias_tipo === "habiles" ? "háb." : "cal.";
+            espArr.push(`Ventana: ${VENTANA_PAGO_LABELS[vTipo] || vTipo} +${vDias}d (${dTipo})`);
         }
-        if (r.tipo_evaluacion) espArr.push(`Eval: ${r.tipo_evaluacion} (${r.dias_evaluacion || 0}d)`);
+        const dPost = r.dias_max_post_pago ?? r.campos_especiales?.dias_max_post_pago ?? 0;
+        if (dPost > 0) espArr.push(`Post-pago: <=${dPost}d`);
+        if (r.pago_previo_moneda === "total_neto_iva") espArr.push(`Cobro: 100% Neto+IVA`);
+        if (r.tipo_evaluacion || r.campos_especiales?.tipo_evaluacion) {
+            const te = r.tipo_evaluacion || r.campos_especiales.tipo_evaluacion;
+            const de = r.dias_evaluacion ?? r.campos_especiales?.dias_evaluacion ?? 0;
+            espArr.push(te === "orden" ? "Eval: por orden" : `Eval: ${te} (${de}d)`);
+        }
+        if (r.solo_primera_compra || r.campos_especiales?.solo_primera_compra) espArr.push("Solo 1era compra");
         if (r.descuento_fallback) espArr.push(`Fallback: ${(parseFloat(r.descuento_fallback)*100).toFixed(2)}%`);
         if (r.regalo_tipo) espArr.push(`Modo: ${r.regalo_tipo}`);
-        if (r.monedas_aplicables && r.monedas_aplicables !== "*") espArr.push(`Monedas: ${r.monedas_aplicables}`);
-        if (r.tipo_diferencial) espArr.push(`Tipo: ${r.tipo_diferencial}`);
+        const monAp = r.monedas_aplicables || r.campos_especiales?.monedas_aplicables;
+        if (monAp && monAp !== "*") espArr.push(`Monedas: ${monAp}`);
+        if (r.aplica_a === "subtotal") {
+            espArr.push("Base: Subtotal global orden (sin IVA)");
+        } else {
+            espArr.push("Base: Subtotal sin IVA (calificables)");
+        }
+        if (r.tope_usd && Number(r.tope_usd) > 0) espArr.push(`Tope: $${Number(r.tope_usd).toFixed(2)}`);
+        if (r.tipo_diferencial || r.campos_especiales?.tipo_diferencial) {
+            espArr.push(`Dif: ${r.tipo_diferencial || r.campos_especiales.tipo_diferencial}`);
+        }
 
         const espText = espArr.length > 0 ? espArr.join(" | ") : "—";
         const vigText = `${r.vigencia_desde || 'N/A'}<br><small style="color:var(--text-muted)">hasta ${r.vigencia_hasta || 'Indefinida'}</small>`;
@@ -3882,7 +3902,7 @@ document.addEventListener("DOMContentLoaded", () => {
                     </label>
                     <span style="font-size:0.7rem; font-weight:600; display:block; text-align:center; color:${r.activo ? '#10b981' : '#ef4444'}">${r.activo ? 'ACTIVA' : 'INACTIVA'}</span>
                 </div>
-                <button type="button" class="btn btn-sm" onclick="window.editarRegla('${tabla}', '${r.regla_id}')" style="background:#e0f2fe; color:#0369a1; border:1px solid #7dd3fc; padding:4px 8px; border-radius:6px; font-size:0.8rem; cursor:pointer;" title="Editar esta regla">✏️</button>
+                <button type="button" class="btn btn-sm" onclick="window.editarRegla('${tabla}', '${r.regla_id}')" style="background:#e0f2fe; color:#0369a1; border:1px solid #7dd3fc; padding:4px 8px; border-radius:6px; font-size:0.8rem; cursor:pointer;" title="Editar esta regla en el constructor maestro">✏️</button>
                 <button type="button" class="btn btn-sm" onclick="window.eliminarRegla('${tabla}', '${r.regla_id}')" style="background:#fee2e2; color:#dc2626; border:1px solid #fca5a5; padding:4px 8px; border-radius:6px; font-size:0.8rem; cursor:pointer;" title="Eliminar regla permanentemente">🗑️</button>
             </div>
         `;
@@ -3899,8 +3919,9 @@ document.addEventListener("DOMContentLoaded", () => {
             }
         }
 
+        const subNombre = r.descripcion || r.etiqueta || r.tipo_nombre || r.nombre || tabla;
         row.innerHTML = `
-            <td><strong>${r.regla_id || 'REGLA'}</strong><br><small style="color:var(--text-muted)">${r.nombre || tabla}</small></td>
+            <td><strong>${r.regla_id || 'REGLA'}</strong>${r.etiqueta ? ` <span class="state-badge" style="background:#dcfce7;color:#166534;font-size:0.7rem;">${r.etiqueta}</span>` : ''}<br><small style="color:var(--text-muted)">${subNombre}</small></td>
             <td><span class="state-badge" style="background:#e0f2fe; color:#0369a1; font-weight:600;">${r.marca || '*'}</span></td>
             <td><span class="state-badge" style="background:#fef3c7; color:#92400e; font-weight:600;">${r.categoria || r.categorias_aplica || '*'}</span></td>
             <td><strong>${tramoText}</strong></td>
@@ -3995,137 +4016,32 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     }
 
-    function prefillRecompra(r, reglaId) {
-        setM2MChecked(recompraForm, ".m2m-rec-marca", r.marca);
-        prefillCategoriaCascada(recompraForm, "rec", r.categoria);
-        setM2MChecked(recompraForm, ".m2m-rec-lista", r.listas_aplicables);
-        setFieldValue("cfg-rec-min-cajas", r.min_unidades ?? 2);
-        setFieldValue("cfg-rec-max-cajas", r.max_unidades ?? 4);
-        setFieldValue("cfg-rec-unidad", r.unidad_medida || "CAJAS");
-        setFieldValue("cfg-rec-tipo-benef", r.tipo_beneficio || "descuento");
-        setFieldValue("cfg-rec-porcentaje", r.porcentaje ?? 0.03);
-        setFieldValue("cfg-rec-ventana-tipo", r.ventana_pago_tipo || "vencimiento");
-        setFieldValue("cfg-rec-ventana-dias", r.ventana_pago_dias ?? 3);
-        setFieldValue("cfg-rec-desde", r.vigencia_desde || "");
-        setFieldValue("cfg-rec-hasta", r.vigencia_hasta || "");
-        const rpp = document.getElementById("cfg-rec-requiere-pago-previo");
-        if (rpp) rpp.checked = !!r.requiere_pago_previo;
-        setFieldValue("cfg-rec-aplica-a", r.aplica_a || "linea");
-        setFieldValue("cfg-rec-descripcion", r.descripcion || "");
-        setEditMode(recompraForm, reglaId);
-        recompraForm.scrollIntoView({ behavior: "smooth", block: "start" });
+    function _aPctHumano(val, fallbackPct) {
+        if (val === undefined || val === null || val === "") return fallbackPct;
+        const n = Number(val);
+        if (!Number.isFinite(n)) return fallbackPct;
+        const pct = (n > 0 && n <= 1) ? (n * 100) : n;
+        return Number(pct.toFixed(4));
     }
 
-    function prefillProntoPago(r, reglaId) {
-        setM2MChecked(prontoPagoForm, ".m2m-pp-marca", r.marca);
-        prefillCategoriaCascada(prontoPagoForm, "pp", r.categoria);
-        setM2MChecked(prontoPagoForm, ".m2m-pp-lista", r.listas_aplicables);
-        setFieldValue("cfg-pp-ventana-tipo", r.ventana_pago_tipo || "entrega");
-        setFieldValue("cfg-pp-ventana-dias", r.ventana_pago_dias ?? 3);
-        setFieldValue("cfg-pp-unidad", r.unidad_medida || "CAJAS");
-        setFieldValue("cfg-pp-tipo-benef", r.tipo_beneficio || "descuento");
-        setFieldValue("cfg-pp-porcentaje", r.porcentaje ?? 0.05);
-        setFieldValue("cfg-pp-monedas", r.monedas_aplicables || "*");
-        setFieldValue("cfg-pp-desde", r.vigencia_desde || "");
-        setFieldValue("cfg-pp-hasta", r.vigencia_hasta || "");
-        const rpp = document.getElementById("cfg-pp-requiere-pago-previo");
-        if (rpp) rpp.checked = !!r.requiere_pago_previo;
-        setFieldValue("cfg-pp-aplica-a", r.aplica_a || "linea");
-        setFieldValue("cfg-pp-descripcion", r.descripcion || "");
-        setEditMode(prontoPagoForm, reglaId);
-        prontoPagoForm.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
-
-    function prefillVolumen(r, reglaId) {
-        setM2MChecked(descuentoVolumenForm, ".m2m-vol-marca", r.marca);
-        prefillCategoriaCascada(descuentoVolumenForm, "vol", r.categoria);
-        setM2MChecked(descuentoVolumenForm, ".m2m-vol-lista", r.listas_aplicables);
-        if (cfgDescVolLitros) cfgDescVolLitros.value = r.litros_minimo ?? r.min_unidades ?? 0;
-        setFieldValue("cfg-desc-vol-max", r.max_unidades ?? 999999);
-        if (cfgDescVolPorcentaje) cfgDescVolPorcentaje.value = r.porcentaje ?? 0.05;
-        setFieldValue("cfg-desc-vol-tipo-eval", r.tipo_evaluacion || "orden");
-        setFieldValue("cfg-desc-vol-dias-eval", r.dias_evaluacion ?? 30);
-        setFieldValue("cfg-desc-vol-unidad", r.unidad_medida || "UNIDADES");
-        setFieldValue("cfg-desc-vol-tipo-benef", r.tipo_beneficio || "descuento");
-        if (cfgDescVolDesde) cfgDescVolDesde.value = r.vigencia_desde || "";
-        if (cfgDescVolHasta) cfgDescVolHasta.value = r.vigencia_hasta || "";
-        const rpp = document.getElementById("cfg-desc-vol-requiere-pago-previo");
-        if (rpp) rpp.checked = !!r.requiere_pago_previo;
-        setFieldValue("cfg-desc-vol-aplica-a", r.aplica_a || "linea");
-        setFieldValue("cfg-desc-vol-descripcion", r.descripcion || "");
-        setEditMode(descuentoVolumenForm, reglaId);
-        descuentoVolumenForm.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
-
-    function prefillPromo(r, reglaId) {
-        setM2MChecked(promoForm, ".m2m-promo-marca", r.marca);
-        prefillCategoriaCascada(promoForm, "promo", r.categoria || r.categorias_aplica);
-        setM2MChecked(promoForm, ".m2m-promo-lista", r.listas_aplicables);
-        setFieldValue("cfg-promo-tipo-beneficio", r.tipo_beneficio || "producto");
-        if (r.productos) {
-            const skus = String(r.productos).split(",").map(s => s.trim());
-            Array.from(document.getElementById("cfg-promo-productos")?.options || []).forEach(o => {
-                o.selected = skus.includes(o.value);
-            });
+    window.limpiarFormularioReglaUnificada = function () {
+        const form = document.getElementById("form-regla-unificada");
+        if (form) {
+            delete form.dataset.editRegla;
+            form.reset();
         }
-        setFieldValue("cfg-promo-compra-minima", r.compra_minima ?? 0);
-        setFieldValue("cfg-promo-max", r.max_unidades ?? 999999);
-        setFieldValue("cfg-promo-unidad", r.unidad_medida || "CAJAS");
-        setFieldValue("cfg-promo-regalo-tipo", r.regalo_tipo || "solo_uno");
-        setFieldValue("cfg-promo-fallback", r.descuento_fallback ?? 0.02);
-        setFieldValue("cfg-promo-valor", r.valor ?? 0);
-        setFieldValue("cfg-promo-solo-primera", r.solo_primera_compra ? "true" : "false");
-        setFieldValue("cfg-promo-desde", r.vigencia_desde || "");
-        setFieldValue("cfg-promo-hasta", r.vigencia_hasta || "");
-        const rpp = document.getElementById("cfg-promo-requiere-pago-previo");
-        if (rpp) rpp.checked = !!r.requiere_pago_previo;
-        setFieldValue("cfg-promo-aplica-a", r.aplica_a || "linea");
-        setFieldValue("cfg-promo-descripcion", r.descripcion || "");
-        setEditMode(promoForm, reglaId);
-        promoForm.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
-
-    function prefillProducto(r, reglaId) {
-        setM2MChecked(productoPromoForm, ".m2m-prod-marca", r.marca);
-        prefillCategoriaCascada(productoPromoForm, "prod", r.categoria);
-        setM2MChecked(productoPromoForm, ".m2m-prod-lista", r.listas_aplicables);
-        if (r.productos) {
-            const skus = String(r.productos).split(",").map(s => s.trim());
-            Array.from(document.getElementById("cfg-prod-select")?.options || []).forEach(o => {
-                o.selected = skus.includes(o.value);
-            });
-        }
-        setFieldValue("cfg-prod-min", r.min_unidades ?? 0);
-        setFieldValue("cfg-prod-max", r.max_unidades ?? 999999);
-        setFieldValue("cfg-prod-unidad", r.unidad_medida || "CAJAS");
-        setFieldValue("cfg-prod-tipo-benef", r.tipo_beneficio || "descuento");
-        setFieldValue("cfg-prod-porcentaje", r.porcentaje ?? 0.05);
-        setFieldValue("cfg-prod-monedas", r.monedas_aplicables || "*");
-        setFieldValue("cfg-prod-desde", r.vigencia_desde || "");
-        setFieldValue("cfg-prod-hasta", r.vigencia_hasta || "");
-        const rpp = document.getElementById("cfg-prod-requiere-pago-previo");
-        if (rpp) rpp.checked = !!r.requiere_pago_previo;
-        setFieldValue("cfg-prod-aplica-a", r.aplica_a || "linea");
-        setFieldValue("cfg-prod-descripcion", r.descripcion || "");
-        setEditMode(productoPromoForm, reglaId);
-        productoPromoForm.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
-
-    function prefillDiferencial(r, reglaId) {
-        setM2MChecked(diferencialForm, ".m2m-dif-lista", r.listas_aplicables);
-        setFieldValue("cfg-dif-nombre", r.descripcion || "Diferencial Cambiario");
-        setFieldValue("cfg-dif-tipo-diferencial", r.tipo_diferencial || "fijo_35_ves_usd");
-        setFieldValue("cfg-dif-porcentaje-fijo", r.porcentaje_fijo ?? 0.35);
-        setFieldValue("cfg-dif-monedas", r.monedas_aplicables || "*");
-        setFieldValue("cfg-dif-desde", r.vigencia_desde || "");
-        setFieldValue("cfg-dif-hasta", r.vigencia_hasta || "");
-        const rpp = document.getElementById("cfg-dif-requiere-pago-previo");
-        if (rpp) rpp.checked = !!r.requiere_pago_previo;
-        setFieldValue("cfg-dif-aplica-a", r.aplica_a || "linea");
-        setFieldValue("cfg-dif-descripcion", r.descripcion || "");
-        setEditMode(diferencialForm, reglaId);
-        diferencialForm.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
+        const tit = document.getElementById("ru-panel-titulo");
+        if (tit) tit.textContent = "⚙️ Constructor Maestro de Reglas de Descuento y Crédito";
+        const btnG = document.getElementById("ru-btn-guardar");
+        if (btnG) btnG.textContent = "💾 Guardar regla";
+        const btnC = document.getElementById("ru-btn-cancelar-edicion");
+        if (btnC) btnC.style.display = "none";
+        const idIn = document.getElementById("ru-regla-id");
+        if (idIn) idIn.value = "";
+        const msg = document.getElementById("ru-mensaje");
+        if (msg) msg.textContent = "";
+        if (typeof window.cambiarTipoRegla === "function") window.cambiarTipoRegla();
+    };
 
     window.editarRegla = function (tabla, reglaId) {
         const r = window._reglasCache[`${tabla}::${reglaId}`];
@@ -4133,27 +4049,142 @@ document.addEventListener("DOMContentLoaded", () => {
             alert("No se encontró la regla en caché -- recarga Configuración e intenta de nuevo.");
             return;
         }
-        const prefillers = {
-            "DescuentosRecompra": prefillRecompra,
-            "DescuentosProntoPago": prefillProntoPago,
-            "DescuentosMarcaCategoria": prefillProntoPago,
-            "DescuentosVolumen": prefillVolumen,
-            "PromocionPrimeraCompra": prefillPromo,
-            "DescuentosProducto": prefillProducto,
-            "DescuentosDiferencialCambiario": prefillDiferencial,
+        const form = document.getElementById("form-regla-unificada");
+        const panel = document.getElementById("regla-unificada-panel");
+        if (!form) return;
+
+        const MAPA_TABLA_TIPO = {
+            "DescuentosProntoPago": "contado",
+            "DescuentosMarcaCategoria": "contado",
+            "DescuentosVolumen": "volumen",
+            "DescuentosRecompra": "recompra",
+            "PromocionPrimeraCompra": "promocion",
+            "DescuentosProducto": "producto",
+            "DescuentosDiferencialCambiario": "diferencial",
+            "ReglasDiasCredito": "credito",
         };
-        const fn = prefillers[tabla];
-        if (!fn) {
-            alert(`Edición no soportada todavía para: ${tabla}`);
-            return;
+        const tipo = MAPA_TABLA_TIPO[tabla] || r.tipo_regla || "contado";
+        setFieldValue("ru-tipo", tipo);
+        window.cambiarTipoRegla();
+
+        setFieldValue("ru-regla-id", r.regla_id || reglaId);
+        setFieldValue("ru-etiqueta", r.etiqueta || "");
+        setFieldValue("ru-descripcion", r.descripcion || r.campos_especiales?.nombre || "");
+        setFieldValue("ru-desde", r.vigencia_desde || "");
+        setFieldValue("ru-hasta", r.vigencia_hasta || "");
+        const chkAct = document.getElementById("ru-activo");
+        if (chkAct) chkAct.checked = r.activo !== false;
+
+        setM2MChecked(form, ".m2m-ru-marca", r.marca || "*");
+        prefillCategoriaCascada(form, "ru", r.categoria || r.categorias_aplica || "*");
+
+        const uMed = String(r.unidad_medida || (tipo === "credito" ? "LITROS" : "UNIDADES")).toUpperCase();
+        const uNormal = (uMed === "CAJAS") ? "UNIDADES" : uMed;
+        setFieldValue("ru-unidad", uNormal);
+        setFieldValue("ru-min", r.min_unidades ?? r.litros_minimo ?? r.compra_minima ?? 0);
+        setFieldValue("ru-max", r.max_unidades ?? r.litros_maximo ?? 999999);
+
+        const listasRaw = String(r.listas_aplicables || "*").trim();
+        if (["*", "LISTAS_VES", "LISTAS_USD"].includes(listasRaw)) {
+            setFieldValue("ru-listas", listasRaw);
+            setFieldValue("ru-listas-csv", "");
+        } else {
+            setFieldValue("ru-listas", "*");
+            setFieldValue("ru-listas-csv", listasRaw);
         }
-        fn(r, reglaId);
+        setFieldValue("ru-listas-excluidas", r.listas_excluidas || "");
+        setFieldValue("ru-monedas-aplicables", r.monedas_aplicables || r.campos_especiales?.monedas_aplicables || "*");
+        setFieldValue("ru-monedas-excluidas", r.monedas_excluidas || "");
+
+        const reqPago = Boolean(r.requiere_pago_previo);
+        const monPrev = String(r.pago_previo_moneda || "cualquiera").toLowerCase();
+        setFieldValue("ru-cobertura-pago", !reqPago ? "no_requiere" : monPrev);
+
+        const vTipo = r.ventana_pago_tipo || r.campos_especiales?.ventana_pago_tipo || "no_aplica";
+        const vDias = r.ventana_pago_dias ?? r.campos_especiales?.ventana_pago_dias ?? 0;
+        setFieldValue("ru-ventana-tipo", vTipo);
+        setFieldValue("ru-ventana-dias", vDias);
+        setFieldValue("ru-ventana-dias-tipo", r.ventana_dias_tipo || "calendario");
+        setFieldValue("ru-dias-post-pago", r.dias_max_post_pago ?? r.campos_especiales?.dias_max_post_pago ?? 0);
+
+        setFieldValue("ru-evaluacion", r.tipo_evaluacion || r.campos_especiales?.tipo_evaluacion || "orden");
+        setFieldValue("ru-dias-eval", r.dias_evaluacion ?? r.campos_especiales?.dias_evaluacion ?? 30);
+        setFieldValue("ru-filtro-historial", r.filtro_historial || r.campos_especiales?.filtro_historial || "todas");
+        setFieldValue("ru-modo-desempate", r.modo_desempate || r.campos_especiales?.modo_desempate || "mayor_pct");
+
+        const tBenef = r.tipo_beneficio || "descuento";
+        setFieldValue("ru-tipo-beneficio", tBenef === "monto_fijo" ? "monto_fijo" : "descuento");
+        setFieldValue("ru-porcentaje", _aPctHumano(r.porcentaje, 5));
+        setFieldValue("ru-monto-fijo", r.monto_fijo ?? 0);
+        setFieldValue("ru-aplica-a", r.aplica_a || "linea");
+        setFieldValue("ru-vol-categorias-descuento", r.categorias_descuento || "");
+
+        const prodsStr = r.productos || r.campos_especiales?.productos || "";
+        const skus = String(prodsStr).split(",").map(s => s.trim()).filter(Boolean);
+        const selProd = document.getElementById("ru-productos");
+        if (selProd) {
+            Array.from(selProd.options).forEach(o => { o.selected = skus.includes(o.value); });
+            const cnt = document.getElementById("ru-productos-count");
+            if (cnt) cnt.textContent = String(selProd.selectedOptions.length);
+        }
+
+        if (tipo === "promocion") {
+            const pTipo = r.tipo_beneficio || "producto";
+            setFieldValue("ru-promo-tipo-benef", pTipo);
+            setFieldValue("ru-regalo", r.regalo_tipo || r.campos_especiales?.regalo_tipo || "solo_uno");
+            const valPromo = pTipo === "porcentaje" ? _aPctHumano(r.valor ?? r.porcentaje, 2) : (r.valor ?? 1);
+            setFieldValue("ru-valor", valPromo);
+            setFieldValue("ru-compra-minima", r.compra_minima ?? r.min_unidades ?? 0);
+            setFieldValue("ru-modo-escalado", r.modo_escalado || r.campos_especiales?.modo_escalado || "fijo");
+            setFieldValue("ru-tope-regalo", r.tope_unidades_regalo ?? 0);
+            const ciclo = r.ciclo_cliente || "";
+            const solo1 = Boolean(r.solo_primera_compra ?? r.campos_especiales?.solo_primera_compra);
+            setFieldValue("ru-frecuencia", ciclo === "solo_recurrentes" ? "solo_recurrentes" : (solo1 || ciclo === "solo_primera" ? "una_vez" : "recurrente"));
+            setFieldValue("ru-categorias-aplica", r.categorias_aplica || r.categoria || "Comercial");
+            setFieldValue("ru-categorias-descuento", r.categorias_descuento ?? "");
+            setFieldValue("ru-fallback", _aPctHumano(r.descuento_fallback ?? r.campos_especiales?.descuento_fallback ?? 0, 0));
+        }
+
+        if (tipo === "diferencial") {
+            setFieldValue("ru-tipo-dif", r.tipo_diferencial || r.campos_especiales?.tipo_diferencial || "fijo_35_ves_usd");
+            setFieldValue("ru-tope", _aPctHumano(r.porcentaje_fijo ?? r.porcentaje, 35));
+        }
+
+        if (tipo === "credito") {
+            setFieldValue("ru-dias-credito", r.dias_credito_max ?? 30);
+        }
+
+        setFieldValue("ru-segmento-cliente", r.segmento_cliente || "*");
+        setFieldValue("ru-tope-usd", r.tope_usd ?? 0);
+        setFieldValue("ru-productos-excluidos", r.productos_excluidos || "");
+        const chkMora = document.getElementById("ru-exige-sin-mora");
+        if (chkMora) chkMora.checked = Boolean(r.exige_sin_mora);
+        const chkHuer = document.getElementById("ru-exige-sin-huerfanos");
+        if (chkHuer) chkHuer.checked = Boolean(r.exige_sin_huerfanos);
+
+        if (typeof window.actualizarVisibilidadBeneficioRU === "function") window.actualizarVisibilidadBeneficioRU();
+
+        form.dataset.editRegla = reglaId;
+        const tit = document.getElementById("ru-panel-titulo");
+        if (tit) tit.textContent = `✏️ Editando Regla: ${reglaId}`;
+        const btnG = document.getElementById("ru-btn-guardar");
+        if (btnG) btnG.textContent = `💾 Actualizar Regla ${reglaId}`;
+        const btnC = document.getElementById("ru-btn-cancelar-edicion");
+        if (btnC) btnC.style.display = "inline-block";
+        if (panel) panel.scrollIntoView({ behavior: "smooth", block: "start" });
     };
 
     // Load Promociones Primera Compra
     const TIPO_LABELS = {
-        "primera_compra": "Primera Compra", "recurrencia": "Recompra",
-        "contado": "Pronto Pago", "contado_ves": "Pronto Pago en VES (camino BCV)", "volumen": "Volumen", "bcv_completo": "Diferencial BCV"
+        "primera_compra": "Primera Compra / Obsequio", "recurrencia": "Recompra / Recurrencia",
+        "contado": "Contado / Pronto Pago (USD)", "contado_ves": "Contado / Pronto Pago VES (BCV)",
+        "volumen": "Volumen", "bcv_completo": "Diferencial Cambiario", "producto": "Promoción Producto"
+    };
+    const MODO_EXCL_LABELS = {
+        "mayor_monto": "Mayor monto USD",
+        "gana_a": "Prevalece A",
+        "gana_b": "Prevalece B",
+        "reevaluar_usd": "Reevalúa ruta USD",
     };
 
     async function loadPromociones() {
@@ -4185,22 +4216,28 @@ document.addEventListener("DOMContentLoaded", () => {
     async function loadExclusiones() {
         if (!excluisionesTableBody) return;
         try {
-            excluisionesTableBody.innerHTML = '<tr><td colspan="4" class="table-empty">Cargando exclusiones...</td></tr>';
+            excluisionesTableBody.innerHTML = '<tr><td colspan="6" class="table-empty">Cargando exclusiones...</td></tr>';
             const res = await fetch("/api/config/exclusiones");
             if (res.ok) {
                 const data = await res.json();
                 if (data.length === 0) {
-                    excluisionesTableBody.innerHTML = '<tr><td colspan="4" class="table-empty">No hay exclusiones configuradas.</td></tr>';
+                    excluisionesTableBody.innerHTML = '<tr><td colspan="6" class="table-empty">No hay exclusiones configuradas.</td></tr>';
                     return;
                 }
                 excluisionesTableBody.innerHTML = "";
                 data.forEach(exc => {
                     const row = document.createElement("tr");
+                    const modoTxt = MODO_EXCL_LABELS[exc.modo_resolucion || "mayor_monto"] || exc.modo_resolucion || "Mayor monto USD";
                     row.innerHTML = `
                         <td><strong>${TIPO_LABELS[exc.regla_tipo_a] || exc.regla_tipo_a}</strong></td>
                         <td style="text-align:center">⟷</td>
                         <td><strong>${TIPO_LABELS[exc.regla_tipo_b] || exc.regla_tipo_b}</strong></td>
+                        <td><span class="state-badge" style="background:#f1f5f9;color:#334155;">${modoTxt}</span></td>
                         <td><span class="semaphore ${exc.activo ? 'verde' : 'rojo'}">${exc.activo ? 'Activa' : 'Inactiva'}</span></td>
+                        <td style="white-space:nowrap;">
+                            <button type="button" class="btn btn-sm" onclick="window.editarExclusionEnConstructor('${exc.regla_tipo_a}', '${exc.regla_tipo_b}', '${exc.modo_resolucion || 'mayor_monto'}', ${Boolean(exc.activo)})" style="background:#e0f2fe; color:#0369a1; border:1px solid #7dd3fc; padding:3px 7px; border-radius:6px; font-size:0.78rem; cursor:pointer;" title="Editar exclusión">✏️</button>
+                            <button type="button" class="btn btn-sm" onclick="window.eliminarExclusion('${exc.regla_tipo_a}', '${exc.regla_tipo_b}')" style="background:#fee2e2; color:#dc2626; border:1px solid #fca5a5; padding:3px 7px; border-radius:6px; font-size:0.78rem; cursor:pointer;" title="Eliminar exclusión">🗑️</button>
+                        </td>
                     `;
                     excluisionesTableBody.appendChild(row);
                 });
@@ -4209,6 +4246,41 @@ document.addEventListener("DOMContentLoaded", () => {
             console.error(err);
         }
     }
+    window.loadExclusiones = loadExclusiones;
+
+    window.nuevaExclusionEnConstructor = function () {
+        setFieldValue("ru-tipo", "exclusion");
+        window.cambiarTipoRegla();
+        document.getElementById("regla-unificada-panel")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    };
+
+    window.editarExclusionEnConstructor = function (tipoA, tipoB, modo, activo) {
+        setFieldValue("ru-tipo", "exclusion");
+        window.cambiarTipoRegla();
+        setFieldValue("ru-excl-a", tipoA);
+        setFieldValue("ru-excl-b", tipoB);
+        setFieldValue("ru-excl-modo", modo || "mayor_monto");
+        const chk = document.getElementById("ru-excl-activo");
+        if (chk) chk.checked = Boolean(activo);
+        document.getElementById("regla-unificada-panel")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    };
+
+    window.eliminarExclusion = async function (tipoA, tipoB) {
+        if (!confirm(`¿Eliminar la exclusión mutua ${tipoA} ↔ ${tipoB}?`)) return;
+        try {
+            const res = await fetch(`/api/config/exclusiones?regla_tipo_a=${encodeURIComponent(tipoA)}&regla_tipo_b=${encodeURIComponent(tipoB)}`, {
+                method: "DELETE",
+            });
+            if (res.ok) {
+                loadExclusiones();
+            } else {
+                const d = await res.json().catch(() => ({}));
+                alert(`❌ ${d.detail || "No se pudo eliminar la exclusión."}`);
+            }
+        } catch (err) {
+            console.error(err);
+        }
+    };
 
     // Save Exclusion Rule
     // El editor viejo de esta familia se retiro el 11-sep-2026: habia dos
@@ -5858,16 +5930,60 @@ document.addEventListener("DOMContentLoaded", () => {
     // podía armar un descuento por producto con ventana de pago, aunque el
     // motor lo soporta. Los 37 campos son un núcleo común más un bloque
     // corto por tipo; el desplegable decide cuál se muestra.
+    window.actualizarVisibilidadBeneficioRU = function() {
+        const tipo = document.getElementById("ru-tipo")?.value || "contado";
+        const tBenef = document.getElementById("ru-tipo-beneficio")?.value || "descuento";
+        const wPct = document.getElementById("ru-wrap-porcentaje");
+        const wFijo = document.getElementById("ru-wrap-monto-fijo");
+        if (wPct && wFijo) {
+            wPct.style.display = tBenef === "monto_fijo" ? "none" : "";
+            wFijo.style.display = tBenef === "monto_fijo" ? "" : "none";
+        }
+        if (tipo === "promocion") {
+            const pBenef = document.getElementById("ru-promo-tipo-benef")?.value || "producto";
+            const lbl = document.getElementById("ru-lbl-valor-promo");
+            if (lbl) {
+                lbl.textContent = pBenef === "porcentaje"
+                    ? "Porcentaje promoción (%) (ej. 2 = 2%)"
+                    : (pBenef === "monto_fijo" ? "Monto fijo promoción (USD)" : "Unidades de obsequio");
+            }
+        }
+    };
+
     window.cambiarTipoRegla = function() {
         const tipo = document.getElementById("ru-tipo")?.value || "contado";
+        const editando = Boolean(document.getElementById("form-regla-unificada")?.dataset.editRegla);
         document.querySelectorAll(".ru-bloque").forEach(b => {
             const tipos = (b.dataset.tipos || "").split(/\s+/);
             b.style.display = tipos.includes(tipo) ? "" : "none";
         });
-        // La unidad de medida solo tiene sentido donde hay un tramo que
-        // contar; en días de crédito son siempre litros.
         const uni = document.getElementById("ru-unidad");
         if (uni && tipo === "credito") uni.value = "LITROS";
+        if (!editando) {
+            const cob = document.getElementById("ru-cobertura-pago");
+            const vTipo = document.getElementById("ru-ventana-tipo");
+            const vDias = document.getElementById("ru-ventana-dias");
+            const dPost = document.getElementById("ru-dias-post-pago");
+            const etq = document.getElementById("ru-etiqueta");
+            if (tipo === "contado") {
+                if (cob) cob.value = "total_neto_iva";
+                if (vTipo) vTipo.value = "entrega";
+                if (vDias) vDias.value = "3";
+                if (etq && !etq.value) etq.placeholder = "Ej: Contado o Pronto Pago";
+            } else if (tipo === "recompra") {
+                if (cob) cob.value = "no_requiere";
+                if (vTipo) vTipo.value = "vencimiento";
+                if (vDias) vDias.value = "3";
+                if (dPost) dPost.value = "3";
+            } else if (tipo === "diferencial") {
+                if (cob) cob.value = "cualquiera";
+            } else {
+                if (cob) cob.value = "no_requiere";
+                if (vTipo) vTipo.value = "no_aplica";
+                if (vDias) vDias.value = "0";
+            }
+        }
+        window.actualizarVisibilidadBeneficioRU();
     };
 
     window.guardarReglaUnificada = async function() {
@@ -5884,41 +6000,82 @@ document.addEventListener("DOMContentLoaded", () => {
         };
         const tipo = v("ru-tipo", "contado");
         const msg = document.getElementById("ru-mensaje");
+        const form = document.getElementById("form-regla-unificada");
+
+        const cobModo = v("ru-cobertura-pago", "no_requiere");
+        const requierePagoPrevio = cobModo !== "no_requiere";
+        const pagoPrevioMoneda = cobModo === "no_requiere" ? "cualquiera" : cobModo;
+
+        const listasCsv = String(v("ru-listas-csv", "")).trim();
+        const listasAplicables = listasCsv ? listasCsv : v("ru-listas", "*");
+
+        const freq = v("ru-frecuencia", "una_vez");
+        const soloPrimera = freq === "una_vez";
+        const cicloCliente = freq === "una_vez" ? "solo_primera" : (freq === "solo_recurrentes" ? "solo_recurrentes" : "todas");
+
+        const tipoBeneficio = tipo === "promocion"
+            ? v("ru-promo-tipo-benef", "producto")
+            : v("ru-tipo-beneficio", "descuento");
+        const catDescuento = tipo === "volumen"
+            ? v("ru-vol-categorias-descuento", "")
+            : v("ru-categorias-descuento", "");
+
         const payload = {
             tipo_regla: tipo,
             regla_id: v("ru-regla-id", ""),
+            etiqueta: v("ru-etiqueta", ""),
             descripcion: v("ru-descripcion", ""),
-            marca: getM2MCheckedValues(document.getElementById("form-regla-unificada"), ".m2m-ru-marca") || "*",
-            categoria: getCategoriaCombinada(document.getElementById("form-regla-unificada"), "ru"),
+            marca: getM2MCheckedValues(form, ".m2m-ru-marca") || "*",
+            categoria: getCategoriaCombinada(form, "ru"),
             unidad_medida: v("ru-unidad", "UNIDADES"),
             vigencia_desde: v("ru-desde", ""),
             vigencia_hasta: v("ru-hasta", ""),
-            activo: v("ru-activo", true),
-            listas_aplicables: v("ru-listas", "*"),
+            activo: tipo === "exclusion" ? v("ru-excl-activo", true) : v("ru-activo", true),
+            listas_aplicables: listasAplicables,
             listas_excluidas: v("ru-listas-excluidas", ""),
+            monedas_aplicables: v("ru-monedas-aplicables", "*"),
             monedas_excluidas: v("ru-monedas-excluidas", ""),
-            requiere_pago_previo: v("ru-pago-previo", false),
+            requiere_pago_previo: requierePagoPrevio,
+            pago_previo_moneda: pagoPrevioMoneda,
+            aplica_a: v("ru-aplica-a", "linea"),
             ventana_pago_tipo: v("ru-ventana-tipo", "no_aplica"),
             ventana_pago_dias: num("ru-ventana-dias", 0),
-            solo_primera_compra: v("ru-frecuencia", "recurrente") === "una_vez",
+            ventana_dias_tipo: v("ru-ventana-dias-tipo", "calendario"),
+            dias_max_post_pago: num("ru-dias-post-pago", 0),
+            solo_primera_compra: soloPrimera,
+            ciclo_cliente: cicloCliente,
+            porcentaje_es_humano: true,
+            tipo_beneficio: tipoBeneficio,
             porcentaje: num("ru-porcentaje", 0),
+            monto_fijo: num("ru-monto-fijo", 0),
             min_unidades: num("ru-min", 0),
             max_unidades: num("ru-max", 999999),
             tipo_evaluacion: v("ru-evaluacion", "orden"),
             dias_evaluacion: num("ru-dias-eval", 30),
+            filtro_historial: v("ru-filtro-historial", "todas"),
+            modo_desempate: v("ru-modo-desempate", "mayor_pct"),
             productos: Array.from(
                 document.getElementById("ru-productos")?.selectedOptions || []
             ).map(o => o.value).join(","),
+            productos_excluidos: v("ru-productos-excluidos", ""),
             regalo_tipo: v("ru-regalo", "solo_uno"),
+            modo_escalado: v("ru-modo-escalado", "fijo"),
+            tope_unidades_regalo: num("ru-tope-regalo", 0),
             valor: num("ru-valor", 0),
             compra_minima: num("ru-compra-minima", 0),
-                // Sobre QUE lineas se aplica el porcentaje (vacio = todas).
-                // Distinto del alcance, que dice que unidades califican.
-                categorias_descuento: document.getElementById("ru-categorias-descuento")?.value || "",
+            categorias_aplica: v("ru-categorias-aplica", "Comercial"),
+            categorias_descuento: catDescuento,
             descuento_fallback: num("ru-fallback", 0),
             tipo_diferencial: v("ru-tipo-dif", "fijo_35_ves_usd"),
-            porcentaje_fijo: num("ru-tope", 0.35),
-            dias_credito_max: num("ru-dias-credito", 30)
+            porcentaje_fijo: num("ru-tope", 35),
+            dias_credito_max: num("ru-dias-credito", 30),
+            segmento_cliente: v("ru-segmento-cliente", "*"),
+            exige_sin_mora: v("ru-exige-sin-mora", false),
+            exige_sin_huerfanos: v("ru-exige-sin-huerfanos", false),
+            tope_usd: num("ru-tope-usd", 0),
+            regla_tipo_a: v("ru-excl-a", ""),
+            regla_tipo_b: v("ru-excl-b", ""),
+            modo_resolucion: v("ru-excl-modo", "mayor_monto"),
         };
         if (msg) { msg.textContent = "Guardando..."; msg.style.color = "#64748b"; }
         try {
@@ -5929,9 +6086,11 @@ document.addEventListener("DOMContentLoaded", () => {
             });
             const data = await res.json();
             if (res.ok) {
+                window.limpiarFormularioReglaUnificada();
                 if (msg) { msg.textContent = "✓ " + (data.message || "Guardada."); msg.style.color = "#059669"; }
-                document.getElementById("ru-regla-id").value = "";
                 if (typeof loadReglasConsolidadas === "function") loadReglasConsolidadas();
+                if (typeof loadExclusiones === "function") loadExclusiones();
+                if (typeof loadReglasDiasCredito === "function") loadReglasDiasCredito();
             } else {
                 if (msg) { msg.textContent = "✕ " + (data.detail || "No se pudo guardar."); msg.style.color = "#dc2626"; }
             }
@@ -5945,15 +6104,6 @@ document.addEventListener("DOMContentLoaded", () => {
         const det = item && item.descuentos_detalle ? item.descuentos_detalle : [];
         if (!det.length) return '<span style="opacity:.5;font-size:.75rem">sin reglas</span>';
         const payload = encodeURIComponent(JSON.stringify(det));
-        // La suma de `det` es el TOTAL que calculó el motor por reglas --
-        // no necesariamente lo que hay que aplicar AHORA. Bandeja 1 ya lo
-        // neta contra lo que Odoo/NC/descuento de sistema cubrieron
-        // (`descuento_pendiente_por_aplicar`); Bandeja 2 además lo topa a
-        // la brecha real facturado-pagado (`nc_subtotal`/`nc_motivo`, ver
-        // `topar_nota_de_credito`). Sin esta cifra, el modal parecía
-        // contradecir la fila (item 4, pedido del usuario, órdenes reales
-        // S00743/S00596: la fila decía $0.00 o $19.53 y el modal sumaba
-        // $27.77 / $38.03).
         const sugerido = (item.nc_subtotal !== undefined && item.nc_subtotal !== null)
             ? item.nc_subtotal
             : item.descuento_pendiente_por_aplicar;
@@ -5961,18 +6111,20 @@ document.addEventListener("DOMContentLoaded", () => {
             sugerido: (typeof sugerido === "number") ? sugerido : null,
             motivo: item.nc_motivo || null,
         }));
-        return `<button class="btn btn-secondary" onclick="verDetalleReglas('${item.so_id}', '${payload}', '${ctx}')" style="padding:0.25rem 0.6rem;font-size:0.75rem;" title="Ver de qué reglas viene el descuento total que calculó el motor">Detalle</button>`;
+        const btnAj = `<button class="btn btn-secondary" onclick="window.abrirModalAjustesDescuentos && window.abrirModalAjustesDescuentos('${item.so_id}')" style="padding:0.25rem 0.55rem;font-size:0.75rem;margin-left:0.25rem;" title="Marcar individualmente qué descuento sugerido NO fue otorgado por el vendedor">⚙️ Por regla</button>`;
+        return `<button class="btn btn-secondary" onclick="verDetalleReglas('${item.so_id}', '${payload}', '${ctx}')" style="padding:0.25rem 0.6rem;font-size:0.75rem;" title="Ver de qué reglas viene el descuento total que calculó el motor">Detalle</button>${btnAj}`;
     };
 
     window.btnDescuentoNoOtorgado = function(item, recargar) {
         if (!item || !item.so_id) return '';
+        const btnIndiv = `<button class="btn btn-secondary" onclick="window.abrirModalAjustesDescuentos && window.abrirModalAjustesDescuentos('${item.so_id}')" style="padding:0.25rem 0.55rem;font-size:0.74rem;margin-right:0.25rem;" title="Quitar o restaurar descuentos sugeridos uno por uno (sin borrar los demás de la orden)">⚙️ Por regla</button>`;
         if (item.descuento_no_otorgado) {
             const quien = (item.descuento_no_otorgado_por || '').replace(/"/g, '&quot;');
             const motivo = (item.descuento_no_otorgado_motivo || '').replace(/"/g, '&quot;');
-            return `<span class="state-badge" style="background:#fef2f2;color:#991b1b;font-weight:600;" title="Marcada por ${quien}. Motivo: ${motivo || 'sin motivo'}">Sin descuento</span>
+            return `${btnIndiv}<span class="state-badge" style="background:#fef2f2;color:#991b1b;font-weight:600;" title="Marcada por ${quien}. Motivo: ${motivo || 'sin motivo'}">Sin descuento</span>
                 <button class="btn btn-secondary" onclick="marcarDescuentoNoOtorgado('${item.so_id}', false, '${recargar}')" style="padding:0.2rem 0.5rem;font-size:0.7rem;margin-left:0.3rem;">Reactivar</button>`;
         }
-        return `<button class="btn btn-secondary" onclick="marcarDescuentoNoOtorgado('${item.so_id}', true, '${recargar}')" style="padding:0.25rem 0.6rem;font-size:0.75rem;" title="El descuento deja de bajar la cuenta por cobrar y no genera nota de crédito">No se otorgó</button>`;
+        return `${btnIndiv}<button class="btn btn-secondary" onclick="marcarDescuentoNoOtorgado('${item.so_id}', true, '${recargar}')" style="padding:0.25rem 0.6rem;font-size:0.75rem;" title="Anula todos los descuentos de la orden">No otorgó ninguno</button>`;
     };
 
     window.marcarDescuentoNoOtorgado = async function(soId, noOtorgado, recargar) {
