@@ -8,8 +8,9 @@ tanto al bot de Telegram como al panel de CxC antes de enviar a Odoo.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from decimal import Decimal
+import re
+from collections.abc import Mapping, Sequence
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from cxc.bancos.diarios import DIARIOS
@@ -316,6 +317,56 @@ def _ordenes_abiertas_cliente(
     ]
 
 
+def _referencia_coincide_en_pago_odoo(
+    ref: str,
+    row: Mapping[str, Any],
+    *,
+    monto_doc: Any = None,
+    partner_id: Any = None,
+) -> bool:
+    """Compara una referencia bancaria sin falsos positivos por subcadenas cortas.
+
+    - Coincidencia exacta contra ``row['referencia']`` (ignorando espacios/mayúsculas): True.
+    - Contra ``row['memo']``: requiere límites alfanuméricos completos (no un número dentro de otro)
+      y, si la referencia es corta (< 6 caracteres, p. ej. ``1528``), exige además mismo monto o
+      mismo cliente para no confundir con memos tipo ``Pago orden 1528``.
+    """
+    est = str(row.get("estado") or "").strip().lower()
+    if est == "cancel":
+        return False
+    ref_clean = re.sub(r"\s+", "", ref.strip().lower())
+    if not ref_clean:
+        return False
+
+    row_ref = re.sub(r"\s+", "", str(row.get("referencia") or "").strip().lower())
+    if row_ref and ref_clean == row_ref:
+        return True
+
+    memo = str(row.get("memo") or "").strip().lower()
+    if not memo:
+        return False
+    patron = re.compile(rf"(?<![a-z0-9]){re.escape(ref_clean)}(?![a-z0-9])")
+    if not patron.search(memo):
+        return False
+
+    if len(ref_clean) >= 6:
+        return True
+
+    # Referencia corta (< 6): exige coincidencia de cliente (si ambos existen) y monto cercano
+    cli_row = str(row.get("cliente_id") or "").strip()
+    if partner_id is not None and cli_row and cli_row != str(partner_id).strip():
+        return False
+    if monto_doc is not None:
+        try:
+            m_doc = Decimal(str(monto_doc))
+            m_row = Decimal(str(row.get("monto") or 0))
+            if abs(m_row - m_doc) > Decimal("0.01"):
+                return False
+        except (InvalidOperation, ValueError, TypeError):
+            return False
+    return True
+
+
 def _buscar_duplicados(
     tipo: str,
     datos: dict[str, Any],
@@ -371,10 +422,15 @@ def _buscar_duplicados(
     if tipo == TIPO_PAGO and repo_cxc is not None and ref and datos.get("monto"):
         try:
             pagos_cxc = repo_cxc.all_pagos_full()
-            ref_low = ref.lower()
+            monto_doc = datos.get("monto")
+            partner_doc = datos.get("partner_odoo_id")
             for row in pagos_cxc:
-                ref_row = str(row.get("referencia") or row.get("memo") or "").strip().lower()
-                if ref_row and ref_low in ref_row:
+                if _referencia_coincide_en_pago_odoo(
+                    ref,
+                    row,
+                    monto_doc=monto_doc,
+                    partner_id=partner_doc,
+                ):
                     dups.append(
                         {
                             "fuente": "pagos_odoo",

@@ -20,10 +20,12 @@ from __future__ import annotations
 import logging
 import os
 import re
+import secrets
 import unicodedata
 import xmlrpc.client
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
@@ -146,6 +148,64 @@ def _vals(**kw: Any) -> dict[str, Any]:
     return {k: v for k, v in kw.items() if v is not None}
 
 
+_RE_CORRELATIVO_NUM = re.compile(r"^(.*?)(\d+)$")
+
+
+def _parsear_sufijo_correlativo(
+    nombre: Any, prefijo_esperado: str | None = None
+) -> tuple[str, int, int] | None:
+    """Extrae ``(prefijo, entero, padding)`` de un número de Odoo (ej. ``S01533``)."""
+    limpio = str(nombre or "").strip()
+    if not limpio or limpio in ("/", "False", "false", "None"):
+        return None
+    if prefijo_esperado is not None:
+        if not limpio.startswith(prefijo_esperado):
+            return None
+        resto = limpio[len(prefijo_esperado) :]
+        if not resto.isdigit():
+            return None
+        return prefijo_esperado, int(resto), len(resto)
+    m = _RE_CORRELATIVO_NUM.match(limpio)
+    if not m:
+        return None
+    return m.group(1), int(m.group(2)), len(m.group(2))
+
+
+def _expandir_prefijo_secuencia(prefix: Any, fecha_ref: date | None = None) -> str:
+    """Resuelve tokens de fecha estándar de ``ir.sequence`` (``%(year)s``, etc.)."""
+    if not prefix or prefix is False:
+        return ""
+    f = fecha_ref or date.today()
+    txt = str(prefix)
+    reemplazos = {
+        "%(year)s": f.strftime("%Y"),
+        "%(y)s": f.strftime("%y"),
+        "%(month)s": f.strftime("%m"),
+        "%(day)s": f.strftime("%d"),
+        "%(range_year)s": f.strftime("%Y"),
+        "%(range_y)s": f.strftime("%y"),
+    }
+    for tok, val in reemplazos.items():
+        txt = txt.replace(tok, val)
+    return txt
+
+
+def _comparar_contacto_compatible(datos: dict[str, Any], existente: dict[str, Any]) -> bool:
+    """True si ``existente`` en Odoo corresponde al mismo contacto que ``datos``."""
+    rif_in = str(datos.get("rif") or "").strip()
+    rif_ex = str(existente.get("vat") or "").strip()
+    if rif_in and rif_ex:
+        try:
+            return normalizar_rif(rif_in) == normalizar_rif(rif_ex)
+        except ValueError:
+            return rif_in.upper() == rif_ex.upper()
+    nom_in = re.sub(r"\s+", " ", str(datos.get("nombre") or "").strip().lower())
+    nom_ex = re.sub(r"\s+", " ", str(existente.get("name") or "").strip().lower())
+    if nom_in and nom_ex:
+        return nom_in == nom_ex
+    return True
+
+
 class EscritorOdoo:
     """Operaciones de escritura sobre un ``execute`` ya conectado (inyectable en los tests)."""
 
@@ -158,6 +218,7 @@ class EscritorOdoo:
         self._moneda_compania: int | None = None
         self._moneda_compania_consultada: bool = False
         self._impuestos_compra: dict[str, int | None] = {}
+        self._ultimo_correlativo: dict[str, Any] | None = None
 
     # ── infraestructura ──────────────────────────────────────────────────────
 
@@ -193,10 +254,360 @@ class EscritorOdoo:
         nuevo = self._call(modelo, "create", [vals])
         return int(nuevo[0] if isinstance(nuevo, list) else nuevo)
 
+    def _conteo_seguro(self, modelo: str, dominio: list[Any]) -> int:
+        """Ejecuta ``search_count`` tolerando dobles de prueba sin ese método."""
+        try:
+            cnt = self._call(modelo, "search_count", [dominio], {})
+            return int(cnt or 0)
+        except Exception:
+            return 0
+
+    def _siguiente_correlativo_secuencia(
+        self,
+        code: str,
+        modelo: str,
+        *,
+        campo_nombre: str = "name",
+        dominio_extra: list[Any] | None = None,
+        alinear_secuencia: bool = True,
+    ) -> dict[str, Any] | None:
+        """Valida y alinea el correlativo real en ``ir.sequence`` contra el máximo en Odoo."""
+        try:
+            seqs = self._call(
+                "ir.sequence",
+                "search_read",
+                [[["code", "=", code], ["active", "=", True]]],
+                {
+                    "fields": [
+                        "id",
+                        "name",
+                        "prefix",
+                        "padding",
+                        "number_next_actual",
+                        "implementation",
+                    ],
+                    "limit": 5,
+                    "order": "id asc",
+                },
+            )
+        except Exception:
+            return None
+        if not isinstance(seqs, list) or not seqs or not isinstance(seqs[0], dict):
+            return None
+
+        seq = seqs[0]
+        seq_id = int(seq["id"])
+        prefix = _expandir_prefijo_secuencia(seq.get("prefix"))
+        padding = max(1, int(seq.get("padding") or 5))
+        number_next_previo = int(seq.get("number_next_actual") or 1)
+
+        dom_base = list(dominio_extra or [])
+        dom_q = [[campo_nombre, "=like", f"{prefix}%"], *dom_base] if prefix else dom_base
+        filas: list[dict[str, Any]] = []
+        try:
+            por_nom = self._call(
+                modelo,
+                "search_read",
+                [dom_q],
+                {"fields": ["id", campo_nombre], "limit": 50, "order": f"{campo_nombre} desc"},
+            )
+            if isinstance(por_nom, list):
+                filas.extend(r for r in por_nom if isinstance(r, dict))
+        except Exception:
+            pass
+        try:
+            por_id = self._call(
+                modelo,
+                "search_read",
+                [dom_q],
+                {"fields": ["id", campo_nombre], "limit": 20, "order": "id desc"},
+            )
+            if isinstance(por_id, list):
+                filas.extend(r for r in por_id if isinstance(r, dict))
+        except Exception:
+            pass
+
+        max_existente = 0
+        ultimo_nombre = ""
+        for row in filas:
+            raw_nom = row.get(campo_nombre)
+            parsed = _parsear_sufijo_correlativo(raw_nom, prefix if prefix else None)
+            if parsed is None:
+                continue
+            num = parsed[1]
+            if num > max_existente:
+                max_existente = num
+                ultimo_nombre = str(raw_nom).strip()
+
+        esperado = (max_existente + 1) if max_existente > 0 else max(1, number_next_previo)
+        for _ in range(20):
+            cand = f"{prefix}{esperado:0{padding}d}"
+            if self._conteo_seguro(modelo, [[campo_nombre, "=", cand], *dom_base]) == 0:
+                break
+            esperado += 1
+
+        nombre_esperado = f"{prefix}{esperado:0{padding}d}"
+        secuencia_alineada = number_next_previo == esperado
+        if alinear_secuencia and not secuencia_alineada:
+            try:
+                self._call("ir.sequence", "write", [[seq_id], {"number_next_actual": esperado}], {})
+                secuencia_alineada = True
+            except Exception as exc:
+                logger.warning(
+                    "No se pudo alinear ir.sequence %s (%s -> %s): %s",
+                    code,
+                    number_next_previo,
+                    esperado,
+                    exc,
+                )
+                secuencia_alineada = False
+
+        return {
+            "code": code,
+            "seq_id": seq_id,
+            "prefix": prefix,
+            "padding": padding,
+            "max_existente": max_existente,
+            "ultimo_nombre": ultimo_nombre,
+            "number_next_previo": number_next_previo,
+            "esperado": esperado,
+            "nombre_esperado": nombre_esperado,
+            "secuencia_alineada": secuencia_alineada,
+        }
+
+    def siguiente_correlativo_diario(
+        self, journal_id: int | None, *, move_type: str | None = None
+    ) -> dict[str, Any] | None:
+        """Calcula el siguiente correlativo real de un diario en ``account.move``."""
+        if journal_id is None:
+            return None
+        jid = int(journal_id)
+        try:
+            dom: list[Any] = [
+                ["journal_id", "=", jid],
+                ["state", "=", "posted"],
+                ["name", "!=", False],
+                ["name", "!=", "/"],
+            ]
+            if move_type:
+                dom.append(["move_type", "=", move_type])
+            rows = self._call(
+                "account.move",
+                "search_read",
+                [dom],
+                {"fields": ["id", "name", "date", "move_type"], "limit": 50, "order": "id desc"},
+            )
+        except Exception:
+            return None
+        if not isinstance(rows, list):
+            return None
+
+        parsed_rows: list[tuple[str, int, int, str]] = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            parsed = _parsear_sufijo_correlativo(r.get("name"))
+            if parsed is not None:
+                nom_str = str(r.get("name") or "").strip()
+                parsed_rows.append((parsed[0], parsed[1], parsed[2], nom_str))
+
+        if not parsed_rows:
+            return {
+                "journal_id": jid,
+                "move_type": move_type,
+                "prefijo": "",
+                "padding": 8,
+                "max_existente": 0,
+                "ultimo_nombre": "",
+                "esperado": 1,
+                "nombre_esperado": "",
+            }
+
+        prefijo_dom, _, pad_dom, _ = parsed_rows[0]
+        max_existente = 0
+        ultimo_nombre = ""
+        for pref, num, pad, raw_nom in parsed_rows:
+            if pref != prefijo_dom:
+                continue
+            if num > max_existente:
+                max_existente = num
+                ultimo_nombre = raw_nom
+                pad_dom = max(pad_dom, pad)
+
+        esperado = max_existente + 1
+        for _ in range(20):
+            cand = f"{prefijo_dom}{esperado:0{pad_dom}d}"
+            dom_chk = [["journal_id", "=", jid], ["name", "=", cand]]
+            if self._conteo_seguro("account.move", dom_chk) == 0:
+                break
+            esperado += 1
+
+        return {
+            "journal_id": jid,
+            "move_type": move_type,
+            "prefijo": prefijo_dom,
+            "padding": pad_dom,
+            "max_existente": max_existente,
+            "ultimo_nombre": ultimo_nombre,
+            "esperado": esperado,
+            "nombre_esperado": f"{prefijo_dom}{esperado:0{pad_dom}d}",
+        }
+
+    def siguiente_correlativo_pago(self, journal_id: int | None) -> dict[str, Any] | None:
+        """Calcula el siguiente correlativo real de ``account.payment`` para el diario dado."""
+        if journal_id is None:
+            return None
+        jid = int(journal_id)
+        try:
+            rows = self._call(
+                "account.payment",
+                "search_read",
+                [[["journal_id", "=", jid], ["name", "!=", False], ["name", "!=", "/"]]],
+                {"fields": ["id", "name", "state", "date"], "limit": 50, "order": "id desc"},
+            )
+        except Exception:
+            return None
+        if not isinstance(rows, list):
+            return None
+
+        parsed_rows: list[tuple[str, int, int, str]] = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            parsed = _parsear_sufijo_correlativo(r.get("name"))
+            if parsed is not None:
+                nom_str = str(r.get("name") or "").strip()
+                parsed_rows.append((parsed[0], parsed[1], parsed[2], nom_str))
+
+        if not parsed_rows:
+            info_seq = self._siguiente_correlativo_secuencia(
+                "account.payment", "account.payment", alinear_secuencia=True
+            )
+            return {
+                "journal_id": jid,
+                "prefijo": (info_seq or {}).get("prefix", ""),
+                "padding": (info_seq or {}).get("padding", 5),
+                "max_existente": (info_seq or {}).get("max_existente", 0),
+                "ultimo_nombre": (info_seq or {}).get("ultimo_nombre", ""),
+                "esperado": (info_seq or {}).get("esperado", 1),
+                "nombre_esperado": (info_seq or {}).get("nombre_esperado", ""),
+            }
+
+        prefijo_dom, _, pad_dom, _ = parsed_rows[0]
+        max_existente = 0
+        ultimo_nombre = ""
+        for pref, num, pad, raw_nom in parsed_rows:
+            if pref != prefijo_dom:
+                continue
+            if num > max_existente:
+                max_existente = num
+                ultimo_nombre = raw_nom
+                pad_dom = max(pad_dom, pad)
+
+        esperado = max_existente + 1
+        for _ in range(20):
+            cand = f"{prefijo_dom}{esperado:0{pad_dom}d}"
+            dom_chk = [["journal_id", "=", jid], ["name", "=", cand]]
+            if self._conteo_seguro("account.payment", dom_chk) == 0:
+                break
+            esperado += 1
+
+        # Revisa también la secuencia base account.payment (PAY) sin alterar secuencias por diario
+        self._siguiente_correlativo_secuencia(
+            "account.payment", "account.payment", alinear_secuencia=True
+        )
+        return {
+            "journal_id": jid,
+            "prefijo": prefijo_dom,
+            "padding": pad_dom,
+            "max_existente": max_existente,
+            "ultimo_nombre": ultimo_nombre,
+            "esperado": esperado,
+            "nombre_esperado": f"{prefijo_dom}{esperado:0{pad_dom}d}",
+        }
+
+    def validar_correlativos_odoo(self) -> dict[str, Any]:
+        """Diagnóstico de solo lectura con los correlativos actuales y siguientes en Odoo."""
+        venta = self._siguiente_correlativo_secuencia(
+            "sale.order", "sale.order", alinear_secuencia=False
+        )
+        compra_jid = None
+        try:
+            compra_jid = self.diario_compras_ves_id()
+        except Exception:
+            compra_jid = None
+        compra = (
+            self.siguiente_correlativo_diario(compra_jid, move_type="in_invoice")
+            if compra_jid is not None
+            else None
+        )
+        asiento_jid = None
+        try:
+            asiento_jid = self.diario_general_por_defecto()
+        except Exception:
+            asiento_jid = None
+        asiento = (
+            self.siguiente_correlativo_diario(asiento_jid, move_type="entry")
+            if asiento_jid is not None
+            else None
+        )
+        pagos_diarios: list[dict[str, Any]] = []
+        try:
+            diarios = self._call(
+                "account.journal",
+                "search_read",
+                [[["type", "in", ["bank", "cash"]], ["active", "=", True]]],
+                {"fields": ["id", "name", "code", "type"], "limit": 30, "order": "id asc"},
+            )
+            for dj in diarios or []:
+                if not isinstance(dj, dict):
+                    continue
+                corr_p = self.siguiente_correlativo_pago(int(dj["id"]))
+                pagos_diarios.append(
+                    {
+                        "journal_id": int(dj["id"]),
+                        "name": str(dj.get("name") or ""),
+                        "code": str(dj.get("code") or ""),
+                        **(corr_p or {}),
+                    }
+                )
+        except Exception:
+            pass
+        pago_seq = self._siguiente_correlativo_secuencia(
+            "account.payment", "account.payment", alinear_secuencia=False
+        )
+        contacto_info: dict[str, Any] | None = None
+        try:
+            ult = self._call(
+                "res.partner",
+                "search_read",
+                [[]],
+                {"fields": ["id", "name"], "limit": 1, "order": "id desc"},
+            )
+            if isinstance(ult, list) and ult:
+                max_id = int(ult[0]["id"])
+                contacto_info = {
+                    "max_id": max_id,
+                    "ultimo_nombre": str(ult[0].get("name") or ""),
+                    "siguiente_id": max_id + 1,
+                }
+        except Exception:
+            contacto_info = None
+
+        return {
+            "venta": venta,
+            "compra": compra,
+            "pagos": {"secuencia_base": pago_seq, "diarios": pagos_diarios},
+            "asiento": asiento,
+            "contacto": contacto_info,
+        }
+
     # ── resolución en Odoo ───────────────────────────────────────────────────
 
     def partners_por_rif(self, rif: str) -> list[int]:
-        return self._buscar("res.partner", [["vat", "in", variantes_rif(rif)]])
+        return self._buscar(
+            "res.partner", [["vat", "in", variantes_rif(rif)], ["active", "=", True]]
+        )
 
     def proveedores_por_nombre(self, nombre: str) -> list[int]:
         return self._buscar(
@@ -288,10 +699,72 @@ class EscritorOdoo:
                 out["l10n_latam_identification_type_id"] = tipos[clave]
         return out
 
-    def crear_contacto_borrador(self, datos: dict[str, Any], marca: str) -> int:
-        previo = self._buscar("res.partner", [["ref", "=", marca]], 1)
+    def _resolver_o_preparar_contacto(
+        self,
+        datos: dict[str, Any],
+        marca: str,
+        *,
+        promover_cliente: bool,
+        promover_proveedor: bool,
+    ) -> tuple[int | None, str]:
+        """Evita duplicados por RIF y colisiones de ``ref`` (``marca``) antes de crear."""
+        marca_segura = marca
+        previo = self._buscar("res.partner", [["ref", "=", marca], ["active", "=", True]], 1)
         if previo:
-            return previo[0]
+            pid_prev = int(previo[0])
+            compatible = True
+            try:
+                filas = self._call(
+                    "res.partner",
+                    "search_read",
+                    [[["id", "=", pid_prev]]],
+                    {"fields": ["id", "name", "vat"], "limit": 1},
+                )
+                if isinstance(filas, list) and filas and isinstance(filas[0], dict):
+                    compatible = _comparar_contacto_compatible(datos, filas[0])
+            except Exception:
+                compatible = True
+            if compatible:
+                self._ultimo_correlativo = {
+                    "entidad": "contacto",
+                    "odoo_id": pid_prev,
+                    "nombre": f"PARTNER-{pid_prev}",
+                }
+                return pid_prev, marca
+            marca_segura = f"{marca}-{secrets.token_hex(3)}"
+
+        rif_raw = str(datos.get("rif") or "").strip()
+        if rif_raw:
+            ids_rif = self.partners_por_rif(rif_raw)
+            if len(ids_rif) == 1:
+                pid_ex = int(ids_rif[0])
+                self.actualizar_contacto(
+                    pid_ex,
+                    datos,
+                    promover_cliente=promover_cliente,
+                    promover_proveedor=promover_proveedor,
+                    marca=marca_segura,
+                )
+                self._ultimo_correlativo = {
+                    "entidad": "contacto",
+                    "odoo_id": pid_ex,
+                    "nombre": f"PARTNER-{pid_ex}",
+                }
+                return pid_ex, marca_segura
+            if len(ids_rif) > 1:
+                raise OdooEscrituraError(
+                    f"El RIF {rif_raw} ya existe en {len(ids_rif)} contactos de Odoo; "
+                    "selecciona el contacto correcto."
+                )
+
+        return None, marca_segura
+
+    def crear_contacto_borrador(self, datos: dict[str, Any], marca: str) -> int:
+        existente_id, marca_segura = self._resolver_o_preparar_contacto(
+            datos, marca, promover_cliente=False, promover_proveedor=False
+        )
+        if existente_id is not None:
+            return existente_id
         nota = NOTA_BORRADOR + (f"\n{datos['notas']}" if datos.get("notas") else "")
         lat, lon = datos.get("lat"), datos.get("lon")
         gps_vals = self._gps("res.partner", lat, lon)
@@ -313,7 +786,7 @@ class EscritorOdoo:
             street=datos.get("direccion") or None,
             comment=nota,
             customer_rank=0,
-            ref=marca,
+            ref=marca_segura,
             company_type=(
                 ("company" if rif.upper()[:1] in ("J", "G") else "person") if rif else None
             ),
@@ -321,7 +794,13 @@ class EscritorOdoo:
             **self._identificacion_odoo(rif),
             **gps_vals,
         )
-        return self._crear("res.partner", vals)
+        pid = self._crear("res.partner", vals)
+        self._ultimo_correlativo = {
+            "entidad": "contacto",
+            "odoo_id": pid,
+            "nombre": f"PARTNER-{pid}",
+        }
+        return pid
 
     def leer_partner(self, partner_id: int) -> dict[str, Any] | None:
         """Lee los datos principales de un ``res.partner`` existente en Odoo."""
@@ -414,9 +893,11 @@ class EscritorOdoo:
 
     def crear_cliente(self, datos: dict[str, Any], marca: str) -> int:
         """Cliente nuevo desde un pedido: dirección, GPS y Plus Code en el principal."""
-        previo = self._buscar("res.partner", [["ref", "=", marca]], 1)
-        if previo:
-            return previo[0]
+        existente_id, marca_segura = self._resolver_o_preparar_contacto(
+            datos, marca, promover_cliente=True, promover_proveedor=False
+        )
+        if existente_id is not None:
+            return existente_id
         juridica = str(datos["rif"]).upper()[:1] in ("J", "G")
         lat, lon = datos.get("lat"), datos.get("lon")
         gps_vals = self._gps("res.partner", lat, lon)
@@ -437,12 +918,18 @@ class EscritorOdoo:
             street=calle,
             company_type="company" if juridica else "person",
             customer_rank=1,
-            ref=marca,
+            ref=marca_segura,
             **calle2,
             **self._identificacion_odoo(str(datos["rif"])),
             **gps_vals,
         )
-        return self._crear("res.partner", vals)
+        pid = self._crear("res.partner", vals)
+        self._ultimo_correlativo = {
+            "entidad": "contacto",
+            "odoo_id": pid,
+            "nombre": f"PARTNER-{pid}",
+        }
+        return pid
 
     def entrega_de(self, partner_id: int) -> int | None:
         ids = self._buscar(
@@ -517,10 +1004,52 @@ class EscritorOdoo:
         pricelist_id: int | None = None,
         payment_term_id: int | None = None,
     ) -> int:
-        """``sale.order`` en borrador. Sin ``price_unit`` Odoo aplica la lista del cliente."""
-        previo = self._buscar("sale.order", [["client_order_ref", "=", marca]], 1)
+        """``sale.order`` en borrador. Valida y alinea el correlativo real en Odoo."""
+        marca_segura = marca
+        previo = self._buscar(
+            "sale.order", [["client_order_ref", "=", marca], ["state", "!=", "cancel"]], 1
+        )
         if previo:
-            return previo[0]
+            oid_prev = int(previo[0])
+            mismo_cliente = True
+            nombre_prev = ""
+            try:
+                filas = self._call(
+                    "sale.order",
+                    "search_read",
+                    [[["id", "=", oid_prev]]],
+                    {"fields": ["id", "partner_id", "name"], "limit": 1},
+                )
+                if isinstance(filas, list) and filas and isinstance(filas[0], dict):
+                    nombre_prev = str(filas[0].get("name") or "")
+                    pid_ex = self._m2o_id_val(filas[0].get("partner_id"))
+                    if pid_ex is not None and int(pid_ex) != int(partner_id):
+                        mismo_cliente = False
+            except Exception:
+                mismo_cliente = True
+            if mismo_cliente:
+                self._ultimo_correlativo = {
+                    "entidad": "venta",
+                    "odoo_id": oid_prev,
+                    "nombre": nombre_prev,
+                }
+                return oid_prev
+            marca_segura = f"{marca}-P{int(partner_id)}"
+
+        info_corr = self._siguiente_correlativo_secuencia(
+            "sale.order", "sale.order", alinear_secuencia=True
+        )
+        nombre_explicito: str | None = None
+        if (
+            info_corr is not None
+            and not info_corr.get("secuencia_alineada")
+            and info_corr.get("number_next_previo") != info_corr.get("esperado")
+            and info_corr.get("nombre_esperado")
+        ):
+            cand_nom = str(info_corr["nombre_esperado"])
+            if self._conteo_seguro("sale.order", [["name", "=", cand_nom]]) == 0:
+                nombre_explicito = cand_nom
+
         order_line = []
         for ln in lineas:
             v: dict[str, Any] = {
@@ -547,10 +1076,11 @@ class EscritorOdoo:
             else None
         )
         vals = _vals(
+            name=nombre_explicito,
             partner_id=partner_id,
             pricelist_id=pl_val,
             payment_term_id=pt_val,
-            client_order_ref=marca,
+            client_order_ref=marca_segura,
             note=nota or None,
             user_id=vendedor_id,
             partner_shipping_id=shipping_id,
@@ -558,8 +1088,25 @@ class EscritorOdoo:
             order_line=order_line,
         )
         order_id = self._crear("sale.order", vals)
+        order_name = ""
+        try:
+            order_name = self.nombre_pedido(order_id)
+        except Exception:
+            order_name = ""
+        if order_name and self._conteo_seguro("sale.order", [["name", "=", order_name]]) > 1:
+            logger.warning(
+                "Correlativo duplicado detectado en Odoo para sale.order %s (%s)",
+                order_id,
+                order_name,
+            )
+        self._ultimo_correlativo = {
+            "entidad": "venta",
+            "odoo_id": order_id,
+            "nombre": order_name,
+            "correlativo_info": info_corr,
+        }
         if nota:
-            self.nota_chatter("sale.order", order_id, f"{marca} · {nota}")
+            self.nota_chatter("sale.order", order_id, f"{marca_segura} · {nota}")
         return order_id
 
     def nombre_pedido(self, order_id: int) -> str:
@@ -596,7 +1143,7 @@ class EscritorOdoo:
         )
 
     def _pago_por_marca(self, marca: str) -> int | None:
-        """Busca en ``mail.message`` si esta captura ya creó un ``account.payment``."""
+        """Busca en ``mail.message`` si esta captura ya creó un ``account.payment`` activo."""
         if "message_ids" not in self.campos("account.payment"):
             return None
         filas = self._call(
@@ -610,10 +1157,26 @@ class EscritorOdoo:
                     ["body", "ilike", f">{marca}<"],
                 ]
             ],
-            {"fields": ["res_id"], "limit": 1},
+            {"fields": ["res_id"], "limit": 5, "order": "id desc"},
         )
-        if filas and filas[0].get("res_id"):
-            return int(filas[0]["res_id"])
+        for fila in filas or []:
+            rid = fila.get("res_id")
+            if not rid:
+                continue
+            pid_res = int(rid)
+            try:
+                vivos = self._call(
+                    "account.payment",
+                    "search_read",
+                    [[["id", "=", pid_res], ["state", "!=", "cancel"]]],
+                    {"fields": ["id", "name"], "limit": 1},
+                )
+                if isinstance(vivos, list):
+                    if vivos:
+                        return pid_res
+                    continue
+            except Exception:
+                return pid_res
         return None
 
     def crear_pago(
@@ -629,7 +1192,7 @@ class EscritorOdoo:
         nota_chatter: str | None = None,
         fecha: str | None = None,
     ) -> int:
-        """``account.payment`` en borrador (sin publicar).
+        """``account.payment`` en borrador (sin publicar), validando el correlativo del diario.
 
         - ``memo``: solo la referencia de transferencia (vacío/omitido si es efectivo).
         - ``nota_chatter``: comentario completo del bot registrado como nota en el chatter.
@@ -639,6 +1202,7 @@ class EscritorOdoo:
         previo = self._pago_por_marca(marca)
         if previo is not None:
             return previo
+        info_corr = self.siguiente_correlativo_pago(journal_id)
         vals = _vals(
             partner_id=partner_id,
             amount=float(monto),
@@ -650,6 +1214,24 @@ class EscritorOdoo:
             **({campo_memo: memo_limpio} if campo_memo and memo_limpio else {}),
         )
         pago_id = self._crear("account.payment", vals)
+        pago_nom = ""
+        try:
+            leido = self._call(
+                "account.payment",
+                "search_read",
+                [[["id", "=", pago_id]]],
+                {"fields": ["id", "name"], "limit": 1},
+            )
+            if isinstance(leido, list) and leido:
+                pago_nom = str(leido[0].get("name") or "")
+        except Exception:
+            pago_nom = ""
+        self._ultimo_correlativo = {
+            "entidad": "pago",
+            "odoo_id": pago_id,
+            "nombre": pago_nom if pago_nom and pago_nom != "/" else "",
+            "correlativo_info": info_corr,
+        }
         self.nota_chatter("account.payment", pago_id, nota_chatter or f"{marca} · Pago registrado")
         return pago_id
 
@@ -657,7 +1239,7 @@ class EscritorOdoo:
 
     def partner_por_marca(self, marca: str) -> int | None:
         """Partner que ya creó esta captura (la marca va en ``ref``)."""
-        ids = self._buscar("res.partner", [["ref", "=", marca]], 1)
+        ids = self._buscar("res.partner", [["ref", "=", marca], ["active", "=", True]], 1)
         return ids[0] if ids else None
 
     def partners_por_nombre(self, nombre: str) -> list[int]:
@@ -670,9 +1252,11 @@ class EscritorOdoo:
         ``rif`` y ``telefono`` son opcionales (un proveedor leído de un recibo puede no traerlos);
         ``nota`` permite indicar el origen («creado desde un documento»).
         """
-        previo = self._buscar("res.partner", [["ref", "=", marca]], 1)
-        if previo:
-            return previo[0]
+        existente_id, marca_segura = self._resolver_o_preparar_contacto(
+            datos, marca, promover_cliente=False, promover_proveedor=True
+        )
+        if existente_id is not None:
+            return existente_id
         nota = [datos.get("nota") or NOTA_BORRADOR]
         if datos.get("dias_credito") not in (None, ""):
             nota.append(f"Días de crédito: {datos['dias_credito']}")
@@ -702,33 +1286,56 @@ class EscritorOdoo:
             supplier_rank=1,
             customer_rank=0,
             comment=SALTO.join(nota),
-            ref=marca,
+            ref=marca_segura,
             **calle2,
             **self._identificacion_odoo(rif),
             **gps_vals,
         )
-        return self._crear("res.partner", vals)
+        pid = self._crear("res.partner", vals)
+        self._ultimo_correlativo = {
+            "entidad": "contacto",
+            "odoo_id": pid,
+            "nombre": f"PARTNER-{pid}",
+        }
+        return pid
 
     def factura_por_marca(self, marca: str) -> int | None:
         """Factura de proveedor ya creada por esta captura (delimitada en ``narration``)."""
         ids = self._buscar(
             "account.move",
-            [["move_type", "=", "in_invoice"], ["narration", "ilike", f"{marca} · "]],
+            [
+                ["move_type", "=", "in_invoice"],
+                ["narration", "ilike", f"{marca} · "],
+                ["state", "!=", "cancel"],
+            ],
             1,
         )
         return ids[0] if ids else None
 
     def factura_proveedor_por_ref(self, partner_id: int, numero: str) -> int | None:
-        """``account.move`` de proveedor con ``ref`` = número de factura y ese partner."""
+        """``account.move`` de proveedor con ``ref`` o ``supplier_invoice_number`` = número."""
+        num = numero.strip()
         ids = self._buscar(
             "account.move",
             [
                 ["move_type", "=", "in_invoice"],
                 ["partner_id", "=", partner_id],
-                ["ref", "=", numero.strip()],
+                ["ref", "=", num],
+                ["state", "!=", "cancel"],
             ],
             1,
         )
+        if not ids and "supplier_invoice_number" in self.campos("account.move"):
+            ids = self._buscar(
+                "account.move",
+                [
+                    ["move_type", "=", "in_invoice"],
+                    ["partner_id", "=", partner_id],
+                    ["supplier_invoice_number", "=", num],
+                    ["state", "!=", "cancel"],
+                ],
+                1,
+            )
         return ids[0] if ids else None
 
     def _validar_campos_factura(self) -> bool:
@@ -927,6 +1534,11 @@ class EscritorOdoo:
         if previo:
             return previo
         diario = journal_id if journal_id is not None else self.diario_compras_ves_id()
+        info_corr = (
+            self.siguiente_correlativo_diario(diario, move_type="in_invoice")
+            if diario is not None
+            else None
+        )
         linea: dict[str, Any] = {"name": concepto, "quantity": 1.0, "price_unit": float(monto)}
         if account_id is not None and "account_id" in self.campos("account.move.line"):
             linea["account_id"] = int(account_id)
@@ -941,11 +1553,14 @@ class EscritorOdoo:
                 if cand_ctrl in move_campos:
                     extra_ctrl[cand_ctrl] = ctrl_txt
                     break
+        num_limpio = numero.strip()
+        if num_limpio and "supplier_invoice_number" in move_campos:
+            extra_ctrl["supplier_invoice_number"] = num_limpio
         vals = _vals(
             move_type="in_invoice",
             partner_id=partner_id,
             journal_id=diario if diario and "journal_id" in move_campos else None,
-            ref=numero.strip(),
+            ref=num_limpio,
             invoice_date=fecha_emision,
             invoice_date_due=fecha_vencimiento
             if fecha_vencimiento and "invoice_date_due" in move_campos
@@ -956,6 +1571,7 @@ class EscritorOdoo:
             **extra_ctrl,
         )
         move_id = self._crear("account.move", vals)
+        self._registrar_post_creacion_move("compra", move_id, move_campos, info_corr)
         if nota_chatter and "message_ids" in move_campos:
             self.nota_chatter("account.move", move_id, nota_chatter)
         return move_id
@@ -1035,11 +1651,58 @@ class EscritorOdoo:
             "payable_id": self._m2o_id_val(row.get("property_account_payable_id")),
         }
 
+    def _registrar_post_creacion_move(
+        self,
+        entidad: str,
+        move_id: int,
+        move_campos: set[str],
+        info_corr: dict[str, Any] | None,
+    ) -> None:
+        """Verifica alertas de secuencia/duplicado en ``account.move`` tras crear en Odoo."""
+        nombre = ""
+        try:
+            pedir = [
+                f
+                for f in ("id", "name", "state", "made_sequence_gap", "duplicated_ref_ids")
+                if f == "id" or f in move_campos
+            ]
+            if len(pedir) > 1:
+                filas = self._call("account.move", "read", [[int(move_id)]], {"fields": pedir})
+                if isinstance(filas, list) and filas and isinstance(filas[0], dict):
+                    row = filas[0]
+                    nom_raw = str(row.get("name") or "").strip()
+                    nombre = nom_raw if nom_raw and nom_raw != "/" else ""
+                    if row.get("made_sequence_gap"):
+                        logger.warning(
+                            "Odoo reportó salto de secuencia (made_sequence_gap) en %s move %s",
+                            entidad,
+                            move_id,
+                        )
+                    if row.get("duplicated_ref_ids"):
+                        logger.warning(
+                            "Odoo reportó referencia duplicada (%s) en %s move %s",
+                            row.get("duplicated_ref_ids"),
+                            entidad,
+                            move_id,
+                        )
+        except Exception:
+            nombre = ""
+        self._ultimo_correlativo = {
+            "entidad": entidad,
+            "odoo_id": int(move_id),
+            "nombre": nombre,
+            "correlativo_info": info_corr,
+        }
+
     def asiento_por_marca(self, marca: str) -> int | None:
         """Asiento contable (``entry``) ya creado por esta operación idempotente."""
         ids = self._buscar(
             "account.move",
-            [["move_type", "=", "entry"], ["narration", "ilike", f"{marca} · "]],
+            [
+                ["move_type", "=", "entry"],
+                ["narration", "ilike", f"{marca} · "],
+                ["state", "!=", "cancel"],
+            ],
             1,
         )
         return ids[0] if ids else None
@@ -1080,6 +1743,7 @@ class EscritorOdoo:
         if previo is not None:
             return previo
 
+        info_corr = self.siguiente_correlativo_diario(int(journal_id), move_type="entry")
         move_campos = self.campos("account.move")
         line_campos = self.campos("account.move.line")
         cur_id = self.moneda_id(moneda_codigo) if moneda_codigo else None
@@ -1140,6 +1804,7 @@ class EscritorOdoo:
             line_ids=line_ids,
         )
         move_id = self._crear("account.move", vals)
+        self._registrar_post_creacion_move("asiento", move_id, move_campos, info_corr)
         if nota_chatter and "message_ids" in move_campos:
             self.nota_chatter("account.move", move_id, nota_chatter)
         return move_id

@@ -7,7 +7,7 @@ import json
 import logging
 import secrets
 from collections.abc import Callable
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -1305,6 +1305,8 @@ class ServicioDocumentos:
             else None
         )
         try:
+            from cxc.db.locks import advisory_lock_engine
+
             partner_id = self._resolver_partner_para_envio(doc, escritor, marca)
             nota_final = _construir_nota_odoo(doc, actor=actor, auto_enviado=auto_enviado)
             crear_kwargs: dict[str, Any] = {}
@@ -1321,18 +1323,20 @@ class ServicioDocumentos:
                             crear_kwargs["payment_term_id"] = pt_id
                     except Exception:
                         pass
-            order_id = escritor.crear_pedido(
-                partner_id=partner_id,
-                lineas=lineas_odoo,
-                marca=marca,
-                nota=nota_final,
-                vendedor_id=escritor.vendedor_id(doc.vendedor_email),
-                shipping_id=None,
-                fecha_entrega=doc.fecha_entrega.isoformat() if doc.fecha_entrega else None,
-                pricelist_id=pricelist_odoo_id,
-                **crear_kwargs,
-            )
-            order_name = escritor.nombre_pedido(order_id)
+            eng_lock = getattr(self._repo, "_engine", None)
+            with advisory_lock_engine(eng_lock, "odoo_correlativo", "sale.order"):
+                order_id = escritor.crear_pedido(
+                    partner_id=partner_id,
+                    lineas=lineas_odoo,
+                    marca=marca,
+                    nota=nota_final,
+                    vendedor_id=escritor.vendedor_id(doc.vendedor_email),
+                    shipping_id=None,
+                    fecha_entrega=doc.fecha_entrega.isoformat() if doc.fecha_entrega else None,
+                    pricelist_id=pricelist_odoo_id,
+                    **crear_kwargs,
+                )
+                order_name = escritor.nombre_pedido(order_id)
         except DocumentoInvalido:
             raise
         except OdooEscrituraError as e:
@@ -1365,6 +1369,101 @@ class ServicioDocumentos:
                         )
                     ]
                 )
+            except Exception:
+                pass
+        if self._repo_cxc is not None and order_name and hasattr(self._repo_cxc, "upsert_ordenes"):
+            try:
+                from cxc.models import OrdenVenta
+
+                self._repo_cxc.upsert_ordenes(
+                    [
+                        OrdenVenta(
+                            so_id=order_name,
+                            cliente_id=str(partner_id),
+                            fecha=date.today(),
+                            fecha_entrega=None,
+                            monto_total=doc.total_con_iva,
+                            lista_precios=str(doc.lista_precios_id or ""),
+                            vendedor_email=doc.vendedor_email,
+                            es_primera_compra=bool(doc.es_primera_compra),
+                            estado_orden="draft",
+                            dias_credito=int(getattr(doc, "dias_credito", 0) or 0),
+                            odoo_order_id=order_id,
+                        )
+                    ]
+                )
+            except Exception:
+                pass
+        eng_docs = getattr(self._repo, "_engine", None) or getattr(
+            self._repo_cxc, "_engine", None
+        )
+        try:
+            from cxc.sync.siembra_odoo import registrar_correlativo_actual
+
+            if order_name:
+                registrar_correlativo_actual(
+                    self._repo_cxc,
+                    engine=eng_docs,
+                    entidad="ordenes_venta",
+                    fuente="odoo",
+                    numero=order_name,
+                )
+            registrar_correlativo_actual(
+                self._repo_cxc,
+                engine=eng_docs,
+                entidad="cxc_pedidos" if doc.tipo == PEDIDO else "cxc_cotizaciones",
+                fuente="cxc",
+                numero=doc.numero,
+            )
+            if partner_id is not None:
+                registrar_correlativo_actual(
+                    self._repo_cxc,
+                    engine=eng_docs,
+                    entidad="contactos_odoo",
+                    fuente="odoo",
+                    numero=f"PARTNER-{int(partner_id)}",
+                )
+        except Exception:
+            pass
+        if eng_docs is not None and partner_id is not None:
+            try:
+                from cxc.contactos.modelos import ContactoMaestro
+                from cxc.contactos.repositorio import RepoContactosSQL
+
+                repo_cm = RepoContactosSQL(eng_docs)
+                cm = repo_cm.obtener_por_odoo_id(int(partner_id))
+                if cm is not None:
+                    cm.estado_validacion = "ENVIADO_ODOO"
+                    if doc.tipo == PEDIDO and cm.rol == "prospecto":
+                        cm.rol = "cliente"
+                    elif doc.tipo == PEDIDO and cm.rol == "proveedor":
+                        cm.rol = "ambos"
+                    cm.posibles_duplicados = [
+                        d
+                        for d in cm.posibles_duplicados
+                        if d.get("odoo_partner_id") != int(partner_id)
+                        and d.get("contacto_id") != cm.contacto_id
+                    ]
+                    repo_cm.actualizar(cm)
+                else:
+                    repo_cm.crear(
+                        ContactoMaestro(
+                            contacto_id=None,
+                            odoo_partner_id=int(partner_id),
+                            origen=doc.origen or "cxc",
+                            rol="cliente" if doc.tipo == PEDIDO else "prospecto",
+                            nombre=doc.cliente_nombre,
+                            rif=doc.rif,
+                            telefono=doc.telefono,
+                            email=doc.email,
+                            direccion=doc.direccion,
+                            plus_code=doc.plus_code,
+                            latitud=doc.latitud,
+                            longitud=doc.longitud,
+                            vendedor_email=doc.vendedor_email,
+                            estado_validacion="ENVIADO_ODOO",
+                        )
+                    )
             except Exception:
                 pass
         campos_fin: dict[str, Any] = {

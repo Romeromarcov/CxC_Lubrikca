@@ -36,6 +36,7 @@ from ..db.schema import (
     catalogo,
     clientes,
     compras_gastos_odoo,
+    contactos_maestro,
     correlativos_sistema,
     documentos_comerciales,
     documentos_operativos,
@@ -180,6 +181,18 @@ def _colecciones_desde_sql(engine: Engine) -> dict[tuple[str, str], list[str]]:
         cols[("cxc_lotes_caja_chica", "cxc")] = [
             str(r[0]) for r in conn.execute(select(lotes_caja_chica.c.codigo)).all() if r[0]
         ]
+        try:
+            rows_cm = conn.execute(
+                select(contactos_maestro.c.contacto_id, contactos_maestro.c.odoo_partner_id)
+            ).all()
+            cols[("cxc_contactos", "cxc")] = [
+                f"CONT-{int(cid)}" for cid, _pid in rows_cm if cid is not None
+            ]
+            cols[("contactos_odoo", "odoo")] = [
+                f"PARTNER-{int(pid)}" for _cid, pid in rows_cm if pid is not None
+            ]
+        except SQLAlchemyError:
+            pass
     return cols
 
 
@@ -228,6 +241,66 @@ def guardar_correlativos_sistema(
     with engine.begin() as conn:
         conn.execute(stmt)
     return serializados
+
+
+def registrar_correlativo_actual(
+    repo: Repository | None = None,
+    *,
+    engine: Engine | None = None,
+    entidad: str,
+    fuente: str,
+    numero: str,
+) -> None:
+    """Actualiza ``correlativos_sistema`` inmediatamente al crear un documento o contacto."""
+    parsed = extraer_correlativo_numerico(numero)
+    if parsed is None:
+        return
+    prefijo, num = parsed
+    ejemplo = str(numero or "").strip()
+    eng = engine if engine is not None else getattr(repo, "_engine", None)
+    if eng is None:
+        return
+    ahora = datetime.now()
+    try:
+        with eng.begin() as conn:
+            actual = conn.execute(
+                select(correlativos_sistema).where(
+                    correlativos_sistema.c.entidad == entidad,
+                    correlativos_sistema.c.prefijo == prefijo,
+                )
+            ).first()
+            if actual is None:
+                conn.execute(
+                    insert(correlativos_sistema).values(
+                        entidad=entidad,
+                        prefijo=prefijo,
+                        ultimo_numero=num,
+                        ejemplo_maximo=ejemplo,
+                        fuente=fuente,
+                        total_registros=1,
+                        actualizado_en=ahora,
+                    )
+                )
+                return
+            ult_act = int(actual.ultimo_numero or 0)
+            nuevo_tot = int(actual.total_registros or 0) + (1 if num > ult_act else 0)
+            if num >= ult_act:
+                conn.execute(
+                    update(correlativos_sistema)
+                    .where(
+                        correlativos_sistema.c.entidad == entidad,
+                        correlativos_sistema.c.prefijo == prefijo,
+                    )
+                    .values(
+                        ultimo_numero=num,
+                        ejemplo_maximo=ejemplo,
+                        fuente=fuente,
+                        total_registros=nuevo_tot,
+                        actualizado_en=ahora,
+                    )
+                )
+    except Exception as exc:
+        logger.debug("No se pudo registrar correlativo actual (%s=%s): %s", entidad, numero, exc)
 
 
 def conteos_tablas_bd(repo: Repository, *, engine: Engine | None = None) -> dict[str, int]:

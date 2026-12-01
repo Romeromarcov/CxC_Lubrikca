@@ -1292,3 +1292,41 @@ def eliminar_vinculacion_venta_api(
     except VinculacionInvalida as exc:
         return JSONResponse(status_code=409, content={"error": str(exc)})
     return JSONResponse(status_code=200, content=res)
+
+
+@router.get("/api/odoo/correlativos")
+def diagnosticar_correlativos_odoo_api(
+    servicio: ServicioDocsDep,
+    cxc_session: str | None = Cookie(default=None),
+) -> JSONResponse:
+    """Consulta en vivo los correlativos de Odoo y su espejo en ``correlativos_sistema``."""
+    _usuario_doc(cxc_session, *PERMISOS_VER_DOCS)
+    repo_cxc, engine = _repo_y_engine(servicio)
+    escritor = _fabrica_escritor_doc()
+    odoo_info: dict[str, Any] = {}
+    if escritor is not None:
+        try:
+            odoo_info = escritor.validar_correlativos_odoo()
+        except Exception as exc:
+            logger.warning("Error consultando correlativos en Odoo: %s", exc)
+            odoo_info = {"error": str(exc)}
+    else:
+        odoo_info = {"escritura_desactivada": True}
+
+    try:
+        from cxc.sync.siembra_odoo import SiembraOdooService
+
+        estado_siembra = SiembraOdooService.estado_actual(repo_cxc, engine=engine)
+        corrs_cxc = estado_siembra.get("correlativos") or []
+    except Exception:
+        corrs_cxc = []
+
+    return JSONResponse(
+        status_code=200,
+        content={
+            "ok": True,
+            "escritura_odoo_activa": escritor is not None,
+            "odoo": odoo_info,
+            "correlativos_sistema": corrs_cxc,
+        },
+    )
