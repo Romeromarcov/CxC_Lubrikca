@@ -484,7 +484,7 @@ class ServicioContactos:
                         telefono=str(r.proveedor_telefono or ""),
                         email=str(r.proveedor_email or ""),
                         direccion=str(r.proveedor_direccion or ""),
-                        vendedor_email=str(r.vendedor_email or ""),
+                        vendedor_email=str(r._mapping.get("vendedor_email") or ""),
                         creado_por=str(r.creado_por or "cxc"),
                         estado_validacion="ENVIADO_ODOO" if pid_int else "PENDIENTE",
                     )
