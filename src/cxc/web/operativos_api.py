@@ -1141,6 +1141,8 @@ def _enriquecer_aplicaciones_recibidos(
             it.get("odoo_pago_id") or it.get("pago_id") or f"op-{it.get('id') or idx}"
         ).strip()
         claves_item.append(pid_k)
+        if str(it.get("estado") or "").strip().upper() == "RECHAZADO":
+            continue
         dup_inputs.append(
             {
                 "pago_id": pid_k,
@@ -1149,6 +1151,7 @@ def _enriquecer_aplicaciones_recibidos(
                 "moneda": it.get("moneda") or "",
                 "metodo_pago": it.get("diario_nombre") or it.get("metodo_pago") or "",
                 "fecha_pago": str(it.get("fecha_documento") or "")[:10],
+                "referencia": str(it.get("referencia") or "").strip(),
             }
         )
     try:

@@ -42,6 +42,7 @@ from .modelos import (
     INCOMPLETO,
     PENDIENTE_APROBACION,
     RECHAZADO,
+    TIPO_FACTURA_PROVEEDOR,
     TIPO_GASTO,
     TIPO_PAGO,
     TIPO_PAGO_PROVEEDOR,
@@ -862,17 +863,19 @@ class ServicioOperativos:
         nota_chatter = "\n".join(p for p in partes if p)
         fecha_str = doc.fecha_documento.isoformat() if doc.fecha_documento else None
         assert doc.monto is not None
-        pago_id = escritor.crear_pago(
-            partner_id=partner_id,
-            monto=doc.monto,
-            journal_id=journal_id,
-            moneda_id=moneda_id,
-            es_cliente=es_cliente,
-            marca=marca,
-            memo=memo_limpio,
-            nota_chatter=nota_chatter,
-            fecha=fecha_str,
-        )
+        eng = getattr(self._repo, "_engine", None)
+        with advisory_lock_engine(eng, "odoo_correlativo", f"pago:{journal_id}"):
+            pago_id = escritor.crear_pago(
+                partner_id=partner_id,
+                monto=doc.monto,
+                journal_id=journal_id,
+                moneda_id=moneda_id,
+                es_cliente=es_cliente,
+                marca=marca,
+                memo=memo_limpio,
+                nota_chatter=nota_chatter,
+                fecha=fecha_str,
+            )
         return "account.payment", pago_id, f"account.payment:{pago_id}", partner_id, journal_id
 
     def _tasa_bcv_para_fecha(self, fecha: Any) -> Decimal | None:
@@ -970,33 +973,35 @@ class ServicioOperativos:
             f"{marca} · Zelle 3ro {cuenta.alias} ref {ref_txt} "
             f"({doc.contraparte_nombre} -> {cuenta.proveedor_nombre})"
         )
-        move_id = escritor.crear_asiento_contable(
-            journal_id=journal_id,
-            fecha=fecha_str,
-            ref=f"ZELLE3-{ref_txt}",
-            moneda_codigo=doc.moneda or cuenta.moneda or "USD",
-            marca=marca_zt,
-            narration=narration_txt,
-            tasa_compania=tasa_bcv,
-            nota_chatter=nota_chatter,
-            lineas=[
-                {
-                    "account_id": cuenta_cxp_id,
-                    "partner_id": cuenta.proveedor_odoo_id,
-                    "name": f"Pago CxP Zelle 3ro {ref_txt} ({doc.contraparte_nombre})",
-                    "debito": doc.monto,
-                    "credito": Decimal("0"),
-                },
-                {
-                    "account_id": cuenta_cxc_id,
-                    "partner_id": cliente_id,
-                    "name": f"Cobro CxC Zelle 3ro {ref_txt} ({cuenta.alias})"
-                    + (f" · {doc.pedido_ref}" if doc.pedido_ref else ""),
-                    "debito": Decimal("0"),
-                    "credito": doc.monto,
-                },
-            ],
-        )
+        eng = getattr(self._repo, "_engine", None)
+        with advisory_lock_engine(eng, "odoo_correlativo", f"asiento:{journal_id}"):
+            move_id = escritor.crear_asiento_contable(
+                journal_id=journal_id,
+                fecha=fecha_str,
+                ref=f"ZELLE3-{ref_txt}",
+                moneda_codigo=doc.moneda or cuenta.moneda or "USD",
+                marca=marca_zt,
+                narration=narration_txt,
+                tasa_compania=tasa_bcv,
+                nota_chatter=nota_chatter,
+                lineas=[
+                    {
+                        "account_id": cuenta_cxp_id,
+                        "partner_id": cuenta.proveedor_odoo_id,
+                        "name": f"Pago CxP Zelle 3ro {ref_txt} ({doc.contraparte_nombre})",
+                        "debito": doc.monto,
+                        "credito": Decimal("0"),
+                    },
+                    {
+                        "account_id": cuenta_cxc_id,
+                        "partner_id": cliente_id,
+                        "name": f"Cobro CxC Zelle 3ro {ref_txt} ({cuenta.alias})"
+                        + (f" · {doc.pedido_ref}" if doc.pedido_ref else ""),
+                        "debito": Decimal("0"),
+                        "credito": doc.monto,
+                    },
+                ],
+            )
         return "account.move", move_id, f"account.move:{move_id}", cliente_id, journal_id
 
     def confirmar_en_cxc(
@@ -1113,32 +1118,34 @@ class ServicioOperativos:
         lbl_pago = " ".join(
             x for x in (doc.metodo_pago or "caja chica", doc.referencia or doc.numero) if x
         )
-        move_id = escritor.crear_asiento_contable(
-            journal_id=int(journal_id),
-            fecha=fecha_str,
-            ref=ref_asiento,
-            moneda_codigo=doc.moneda or "VES",
-            marca=marca_asiento,
-            narration=narration,
-            tasa_compania=tasa_bcv,
-            nota_chatter=nota_chatter,
-            lineas=[
-                {
-                    "account_id": int(cuenta_deb_id),
-                    "partner_id": partner_id,
-                    "name": f"Gasto menor ({doc.categoria or 'general'}): {concepto}",
-                    "debito": doc.monto,
-                    "credito": Decimal("0"),
-                },
-                {
-                    "account_id": int(cuenta_cred_id),
-                    "partner_id": partner_id,
-                    "name": f"Contrapartida {lbl_pago}",
-                    "debito": Decimal("0"),
-                    "credito": doc.monto,
-                },
-            ],
-        )
+        eng = getattr(self._repo, "_engine", None)
+        with advisory_lock_engine(eng, "odoo_correlativo", f"asiento:{int(journal_id)}"):
+            move_id = escritor.crear_asiento_contable(
+                journal_id=int(journal_id),
+                fecha=fecha_str,
+                ref=ref_asiento,
+                moneda_codigo=doc.moneda or "VES",
+                marca=marca_asiento,
+                narration=narration,
+                tasa_compania=tasa_bcv,
+                nota_chatter=nota_chatter,
+                lineas=[
+                    {
+                        "account_id": int(cuenta_deb_id),
+                        "partner_id": partner_id,
+                        "name": f"Gasto menor ({doc.categoria or 'general'}): {concepto}",
+                        "debito": doc.monto,
+                        "credito": Decimal("0"),
+                    },
+                    {
+                        "account_id": int(cuenta_cred_id),
+                        "partner_id": partner_id,
+                        "name": f"Contrapartida {lbl_pago}",
+                        "debito": Decimal("0"),
+                        "credito": doc.monto,
+                    },
+                ],
+            )
         return "account.move", move_id, f"account.move:{move_id}", partner_id, int(journal_id)
 
     def _enviar_documento_compra(
@@ -1250,21 +1257,23 @@ class ServicioOperativos:
             kwargs_fac["tax_ids"] = tax_ids
         if doc.numero_control and doc.numero_control.strip():
             kwargs_fac["numero_control"] = doc.numero_control.strip()
-        move_id = escritor.crear_factura_proveedor(
-            partner_id=partner_id,
-            numero=etiqueta_num,
-            fecha_emision=fecha_str,
-            fecha_vencimiento=venc_str,
-            moneda_id=moneda_id,
-            monto=monto_linea,
-            concepto=concepto,
-            marca=marca,
-            narration=resumen_str,
-            journal_id=diario_id,
-            account_id=doc.cuenta_contable_id,
-            nota_chatter=nota_chatter,
-            **kwargs_fac,
-        )
+        eng = getattr(self._repo, "_engine", None)
+        with advisory_lock_engine(eng, "odoo_correlativo", "compra:in_invoice"):
+            move_id = escritor.crear_factura_proveedor(
+                partner_id=partner_id,
+                numero=etiqueta_num,
+                fecha_emision=fecha_str,
+                fecha_vencimiento=venc_str,
+                moneda_id=moneda_id,
+                monto=monto_linea,
+                concepto=concepto,
+                marca=marca,
+                narration=resumen_str,
+                journal_id=diario_id,
+                account_id=doc.cuenta_contable_id,
+                nota_chatter=nota_chatter,
+                **kwargs_fac,
+            )
         if not es_gasto and hasattr(escritor, "verificar_totales_factura"):
             verif_odoo = escritor.verificar_totales_factura(
                 move_id,
@@ -1408,6 +1417,50 @@ class ServicioOperativos:
             if so_norm is not None and so_norm.so_id != doc.pedido_ref:
                 campos_ok["pedido_ref"] = so_norm.so_id
         actualizado = self._repo.actualizar(doc.documento_id, campos_ok)
+        eng_op = getattr(self._repo, "_engine", None) or getattr(self._repo_cxc, "_engine", None)
+        try:
+            from cxc.sync.siembra_odoo import registrar_correlativo_actual
+
+            registrar_correlativo_actual(
+                self._repo_cxc,
+                engine=eng_op,
+                entidad="cxc_operativos",
+                fuente="cxc",
+                numero=actualizado.numero,
+            )
+            if pid is not None:
+                registrar_correlativo_actual(
+                    self._repo_cxc,
+                    engine=eng_op,
+                    entidad="contactos_odoo",
+                    fuente="odoo",
+                    numero=f"PARTNER-{int(pid)}",
+                )
+            ult_corr = getattr(escritor, "_ultimo_correlativo", None)
+            if isinstance(ult_corr, dict):
+                nom_corr = str(ult_corr.get("nombre") or "").strip()
+                if not nom_corr:
+                    cinfo = ult_corr.get("correlativo_info")
+                    if isinstance(cinfo, dict):
+                        nom_corr = str(cinfo.get("nombre_esperado") or "").strip()
+                if nom_corr:
+                    ent_map = {
+                        TIPO_PAGO: "pagos_recibidos",
+                        TIPO_PAGO_PROVEEDOR: "pagos_proveedores",
+                        TIPO_FACTURA_PROVEEDOR: "compras_gastos",
+                        TIPO_GASTO: "compras_gastos",
+                    }
+                    ent_odoo = ent_map.get(doc.tipo)
+                    if ent_odoo:
+                        registrar_correlativo_actual(
+                            self._repo_cxc,
+                            engine=eng_op,
+                            entidad=ent_odoo,
+                            fuente="odoo",
+                            numero=nom_corr,
+                        )
+        except Exception:
+            pass
         if doc.captura_id is not None and self._repo_capturas is not None:
             try:
                 self._repo_capturas.actualizar(

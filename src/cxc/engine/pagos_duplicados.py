@@ -93,15 +93,29 @@ def detectar_pagos_duplicados(pagos: list[dict[str, Any]]) -> dict[str, list[str
     referenciar, y agruparlo con los demás sin id inventaría duplicados.
     """
     grupos: dict[tuple[str, Decimal, str, str, str], list[str]] = {}
+    refs: dict[str, str] = {}
     for p in pagos:
         pid = str(p.get("pago_id", "") or "").strip()
         if not pid:
             continue
+        cli = str(p.get("cliente_id", "") or "").strip()
+        ref = str(p.get("referencia", "") or "").strip().lower()
+        if not cli and not ref:
+            continue
+        refs[pid] = ref
         grupos.setdefault(clave_de_pago(p), []).append(pid)
 
     duplicados: dict[str, list[str]] = {}
     for pids in grupos.values():
         if len(pids) > 1:
             for pid in pids:
-                duplicados[pid] = [otro for otro in pids if otro != pid]
+                ref_pid = refs.get(pid, "")
+                otros = [
+                    otro
+                    for otro in pids
+                    if otro != pid
+                    and not (ref_pid and refs.get(otro, "") and ref_pid != refs.get(otro, ""))
+                ]
+                if otros:
+                    duplicados[pid] = otros
     return duplicados

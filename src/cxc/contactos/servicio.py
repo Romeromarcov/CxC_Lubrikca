@@ -817,6 +817,19 @@ class ServicioContactos:
         c.es_borrador_telegram = False
         actualizado = self.repo.actualizar(c)
         self._recalcular_alertas_duplicados()
+        if c.odoo_partner_id is not None:
+            try:
+                from cxc.sync.siembra_odoo import registrar_correlativo_actual
+
+                registrar_correlativo_actual(
+                    None,
+                    engine=self._engine,
+                    entidad="contactos_odoo",
+                    fuente="odoo",
+                    numero=f"PARTNER-{int(c.odoo_partner_id)}",
+                )
+            except Exception:
+                pass
         try:
             from cxc.web.directorio_api import limpiar_cache_directorio
 

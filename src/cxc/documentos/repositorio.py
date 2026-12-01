@@ -199,11 +199,25 @@ class RepoDocumentosSQL:
     def crear(
         self, cabecera: dict[str, Any], lineas: Sequence[dict[str, Any]]
     ) -> DocumentoComercial:
+        from cxc.db.locks import advisory_lock_conn
+
         ahora = datetime.now()
         vals = _serializar_campos_sql(cabecera)
         tipo = str(vals["tipo"])
-        temporal = f"{_prefijo(tipo)}-TMP-{ahora.timestamp():.6f}"
+        pref = _prefijo(tipo)
+        temporal = f"{pref}-TMP-{ahora.timestamp():.6f}"
         with self._engine.begin() as conn:
+            advisory_lock_conn(conn, "doc_comercial_num", pref)
+            ultimo = conn.execute(
+                select(func.max(documentos_comerciales.c.numero)).where(
+                    documentos_comerciales.c.numero.like(f"{pref}-%")
+                )
+            ).scalar_one_or_none()
+            max_prev = 0
+            if ultimo and "-" in str(ultimo):
+                parte = str(ultimo).split("-", 1)[1]
+                if parte.isdigit():
+                    max_prev = int(parte)
             fila = conn.execute(
                 insert(documentos_comerciales)
                 .values(
@@ -215,7 +229,8 @@ class RepoDocumentosSQL:
                 .returning(*documentos_comerciales.c)
             ).one()
             doc_id = int(fila.documento_id)
-            numero = f"{_prefijo(tipo)}-{doc_id:05d}"
+            sig_num = max(doc_id, max_prev + 1)
+            numero = f"{pref}-{sig_num:05d}"
             fila = conn.execute(
                 update(documentos_comerciales)
                 .where(documentos_comerciales.c.documento_id == doc_id)
