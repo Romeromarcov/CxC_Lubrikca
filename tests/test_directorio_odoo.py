@@ -432,3 +432,41 @@ def test_api_refresh_y_errores_502_503(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(HTTPException) as exc:
         get_lector_odoo()
     assert exc.value.status_code == 503
+
+
+def test_filtrar_contactos_prioriza_nombre_y_rif_sobre_vendedor() -> None:
+    contactos = [
+        mapear_contacto(
+            {
+                "id": 100,
+                "name": "AUTOREPUESTOS EL VENDEDOR CA",
+                "vat": "J-111111111",
+                "customer_rank": 1,
+                "supplier_rank": 0,
+                "user_id": [9, "CASERES GONZALEZ RONALD OSWALDO"],
+            }
+        ),
+        mapear_contacto(
+            {
+                "id": 101,
+                "name": "INVERSIONES DEL SUR CA",
+                "vat": "J-222222222",
+                "customer_rank": 1,
+                "supplier_rank": 0,
+                "user_id": [9, "CASERES GONZALEZ RONALD OSWALDO"],
+            }
+        ),
+        mapear_contacto(
+            {
+                "id": 2283,
+                "name": "Ronald Socorro",
+                "vat": "V-12345678",
+                "customer_rank": 1,
+                "supplier_rank": 0,
+                "user_id": [5, "Marco Vendedor"],
+            }
+        ),
+    ]
+    res = filtrar_contactos(contactos, q="Ronald")
+    assert [c.id for c in res] == [2283, 100, 101]
+

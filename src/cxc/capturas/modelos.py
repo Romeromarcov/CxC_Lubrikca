@@ -111,6 +111,41 @@ CAMPOS_COMPLETABLES: dict[str, frozenset[str]] = {
 KINDS_COMPLETABLES = frozenset(CAMPOS_COMPLETABLES)
 
 
+_RE_PEDIDO_NUM = re.compile(
+    r"^(?:SO?|ORD(?:EN)?|PED(?:IDO)?)?[\s#:.-]*0*(\d{1,6})$",
+    re.IGNORECASE,
+)
+
+
+def normalizar_pedido_ref(raw: Any) -> list[str]:
+    """Genera variantes canónicas para buscar una orden de venta (p. ej. ``1342`` -> ``S01342``)."""
+    txt = str(raw or "").strip().lstrip("#").strip()
+    if not txt:
+        return []
+    upper = txt.upper()
+    candidatos: list[str] = []
+    m = _RE_PEDIDO_NUM.match(upper)
+    if m:
+        num = int(m.group(1))
+        for cand in (f"S{num:05d}", f"S{num}", str(num), upper):
+            if cand and cand not in candidatos:
+                candidatos.append(cand)
+        return candidatos
+    return [upper]
+
+
+def buscar_orden_por_ref(repo_cxc: Any, pedido_ref: Any) -> Any | None:
+    """Busca una orden en ``repo_cxc`` usando las variantes canónicas de ``pedido_ref``."""
+    if repo_cxc is None or not hasattr(repo_cxc, "get_orden"):
+        return None
+    cands = normalizar_pedido_ref(pedido_ref)
+    for cand in cands:
+        so = repo_cxc.get_orden(cand)
+        if so is not None:
+            return so
+    return None
+
+
 class CapturaInvalida(ValueError):
     """La captura no se puede registrar. ``faltan`` nombra los campos que lo causan."""
 

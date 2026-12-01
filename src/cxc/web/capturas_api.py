@@ -365,6 +365,12 @@ def _sincronizar_contacto_desde_captura(captura: Any) -> dict[str, Any]:
         )
         if c is None:
             return {}
+        try:
+            from cxc.web.directorio_api import limpiar_cache_directorio
+
+            limpiar_cache_directorio()
+        except Exception:
+            pass
         return {
             "contacto_maestro_id": c.contacto_id,
             "completitud_pct": c.completitud_pct,

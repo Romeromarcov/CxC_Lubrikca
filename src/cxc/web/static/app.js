@@ -9719,12 +9719,29 @@ document.addEventListener("DOMContentLoaded", () => {
         };
     }
 
+    function _opAplicarContraparteDetectada(c) {
+        if (!c || !c.id) return;
+        document.getElementById("op-f-partner-id").value = String(c.id);
+        document.getElementById("op-f-contraparte").value = c.nombre || "";
+        if (c.rif) document.getElementById("op-f-rif").value = c.rif;
+        const inpC = document.getElementById("op-f-buscar-contacto");
+        if (inpC) inpC.value = c.nombre || "";
+    }
+
     function _opRenderAlertasValidacion(val) {
         const box = document.getElementById("op-modal-alertas");
         if (!box || !val) return;
         const alertas = val.alertas || [];
         const falt = val.faltantes || [];
         const partes = [];
+        const pidActual = document.getElementById("op-f-partner-id")?.value;
+        const resC = val.contraparte_resuelta;
+        if (resC && resC.id && String(pidActual || "") !== String(resC.id)) {
+            partes.push(`<div style="border-left:4px solid #16a34a; background:#f0fdf4; padding:0.5rem 0.85rem; border-radius:6px; color:#166534; font-size:0.84rem; margin-bottom:0.4rem; display:flex; align-items:center; justify-content:space-between; gap:0.5rem; flex-wrap:wrap;">
+                <span><strong>✓ Cliente/Contraparte identificado:</strong> ${_capEsc(resC.nombre)} (#${_capEsc(resC.id)})${resC.rif ? " · " + _capEsc(resC.rif) : ""}</span>
+                <button type="button" id="op-btn-usar-detectado" class="btn-secondary" style="padding:0.25rem 0.6rem; font-size:0.78rem;">Usar este contacto</button>
+            </div>`);
+        }
         if (falt.length) {
             partes.push(`<div style="border-left:4px solid #e11d48; background:#fff1f2; padding:0.5rem 0.85rem; border-radius:6px; color:#9f1239; font-size:0.84rem; margin-bottom:0.4rem;"><strong>Faltan datos:</strong> ${falt.map(_capEsc).join(", ")}</div>`);
         }
@@ -9735,6 +9752,13 @@ document.addEventListener("DOMContentLoaded", () => {
             partes.push(`<div style="border-left:4px solid #2563eb; background:#eff6ff; padding:0.45rem 0.85rem; border-radius:6px; color:#1e3a8a; font-size:0.82rem;"><strong>Regla Odoo:</strong> ${_capEsc(val.regla_odoo)}</div>`);
         }
         box.innerHTML = partes.join("");
+        const btnDet = document.getElementById("op-btn-usar-detectado");
+        if (btnDet && resC) {
+            btnDet.addEventListener("click", () => {
+                _opAplicarContraparteDetectada(resC);
+                _opProgramarValidacion();
+            });
+        }
     }
 
     function _opProgramarValidacion() {
@@ -9979,7 +10003,7 @@ document.addEventListener("DOMContentLoaded", () => {
             _opProgramarValidacion();
         });
         ["op-f-contraparte", "op-f-rif", "op-f-monto", "op-f-moneda", "op-f-metodo",
-         "op-f-referencia", "op-f-banco", "op-f-diario", "op-f-num-doc", "op-f-base",
+         "op-f-referencia", "op-f-banco", "op-f-diario", "op-f-pedido-ref", "op-f-num-doc", "op-f-base",
          "op-f-iva", "op-f-categoria", "op-f-concepto", "op-f-sin-factura"].forEach((idEl) => {
             document.getElementById(idEl)?.addEventListener("input", _opProgramarValidacion);
             document.getElementById(idEl)?.addEventListener("change", _opProgramarValidacion);

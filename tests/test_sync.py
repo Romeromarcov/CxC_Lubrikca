@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 
+import pytest
+
 from cxc.models import Moneda, SerieTasa, TipoTasa
 from cxc.odoo.client import OdooReader
 from cxc.repositories import InMemoryRepository
@@ -128,3 +130,127 @@ def test_sync_nunca_toca_vinculaciones_ni_serietasas() -> None:
     # Intactas.
     assert repo.all_vinculaciones() == [vinc]
     assert repo.all_serie_tasas() == [serie]
+
+
+def test_resincronizar_vinculaciones_recupera_o_omite_so_id_faltante() -> None:
+    from unittest.mock import patch
+
+    from cxc.web.app import _resincronizar_vinculaciones_con_odoo
+
+    from . import builders as b
+
+    repo = InMemoryRepository()
+    repo.upsert_clientes([b.cliente("10")])
+    repo.upsert_ordenes([b.orden("S01513", cliente_id="10")])
+    repo.add_metodo_pago(b.metodo("1", moneda=Moneda.USD, es_contado=True))
+    repo.upsert_pagos([b.pago("P1", cliente_id="10", monto="50", metodo_id="1")])
+    repo.add_vinculacion(
+        b.vinculacion(
+            "V1",
+            pago_id="P1",
+            so_id="S01513",
+            monto_aplicado="50",
+            moneda_abono=Moneda.USD,
+            tipo_tasa_abono=TipoTasa.N_A,
+            hora=datetime(2026, 11, 20, 10, 0),
+        )
+    )
+
+    # Caso 1: Odoo dice que P1 se aplicó a S01447, ausente en espejo pero recuperable vía sale.order
+    def exec_recupera(model: str, method: str, args: list, kwargs: dict) -> list:
+        if model == "account.payment":
+            return [{"id": 1, "state": "posted", "name": "P1", "amount": 50.0}]
+        if model == "sale.order":
+            return [
+                {
+                    "id": 1447,
+                    "name": "S01447",
+                    "partner_id": [10, "Cliente 10"],
+                    "date_order": "2026-11-18 10:00:00",
+                    "amount_total": 50.0,
+                    "pricelist_id": [1, "Lista"],
+                    "invoice_status": "to invoice",
+                    "delivery_status": "full",
+                    "state": "sale",
+                }
+            ]
+        return []
+
+    with patch(
+        "cxc.web.app.get_live_pagos_conciliados",
+        return_value=[
+            {
+                "pago_id": "P1",
+                "monto_original": 50.0,
+                "moneda": "USD",
+                "fecha_pago": "2026-11-20",
+                "so_ids": ["S01447"],
+            }
+        ],
+    ):
+        cambios = _resincronizar_vinculaciones_con_odoo(repo, exec_recupera)
+
+    assert repo.get_orden("S01447") is not None
+    assert [v.so_id for v in repo.all_vinculaciones() if v.pago_id == "P1"] == ["S01447"]
+    assert any(c.get("so_id_nuevo") == "S01447" for c in cambios)
+
+    # Caso 2: S99999 tampoco existe en Odoo -> omite sin lanzar error ni romper FK
+    def exec_no_existe(model: str, method: str, args: list, kwargs: dict) -> list:
+        if model == "account.payment":
+            return [{"id": 1, "state": "posted", "name": "P1", "amount": 50.0}]
+        return []
+
+    with patch(
+        "cxc.web.app.get_live_pagos_conciliados",
+        return_value=[
+            {
+                "pago_id": "P1",
+                "monto_original": 50.0,
+                "moneda": "USD",
+                "fecha_pago": "2026-11-20",
+                "so_ids": ["S99999"],
+            }
+        ],
+    ):
+        cambios2 = _resincronizar_vinculaciones_con_odoo(repo, exec_no_existe)
+
+    assert [v.so_id for v in repo.all_vinculaciones() if v.pago_id == "P1"] == ["S01447"]
+    assert any(c.get("tipo") == "so_id_faltante" for c in cambios2)
+
+
+def test_sincronizar_contactos_maestro_odoo_upsert_y_limpia_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import MagicMock
+
+    from cxc.odoo.directorio import mapear_contacto
+    from cxc.web.app import _sincronizar_contactos_maestro_odoo
+
+    repo = InMemoryRepository()
+    repo._engine = object()  # type: ignore[attr-defined]
+    calls: dict[str, int] = {"cache": 0}
+    svc_mock = MagicMock()
+    svc_mock.sincronizar_desde_odoo.return_value = {
+        "creados": 2,
+        "actualizados": 1,
+        "pares_duplicados": 0,
+    }
+    svc_mock.absorber_locales.return_value = 0
+
+    monkeypatch.setattr("cxc.odoo.directorio.conectar_lectura", lambda cfg: object())
+    monkeypatch.setattr(
+        "cxc.odoo.directorio.LectorDirectorioOdoo.leer_contactos",
+        lambda self: [mapear_contacto({"id": 1, "name": "Uno", "customer_rank": 1})],
+    )
+    monkeypatch.setattr("cxc.contactos.repositorio.RepoContactosSQL", lambda eng: object())
+    monkeypatch.setattr("cxc.contactos.servicio.ServicioContactos", lambda r, engine=None: svc_mock)
+    monkeypatch.setattr(
+        "cxc.web.directorio_api.limpiar_cache_directorio",
+        lambda: calls.__setitem__("cache", calls["cache"] + 1),
+    )
+
+    stats = _sincronizar_contactos_maestro_odoo(repo, object())
+    assert stats["creados"] == 2
+    assert stats["locales_importados"] == 0
+    assert calls["cache"] == 1
+

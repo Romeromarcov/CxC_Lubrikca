@@ -9,7 +9,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from cxc.capturas.modelos import es_efectivo
+from cxc.capturas.modelos import buscar_orden_por_ref, es_efectivo, normalizar_nombre
 from cxc.capturas.repositorio import RepoCapturas
 from cxc.capturas.servicio import _Incompleto, resolver_diario
 from cxc.db.locks import advisory_lock_engine
@@ -32,7 +32,7 @@ from .contabilidad_gastos import (
     resolver_cuenta_credito_gasto,
     resolver_cuenta_debito_gasto,
 )
-from .cuentas_receptoras import CuentaReceptora, validar_destino_pago
+from .cuentas_receptoras import CuentaReceptora, _mismo_rif, validar_destino_pago
 from .modelos import (
     BORRADOR,
     CATEGORIAS_GASTO,
@@ -564,11 +564,96 @@ class ServicioOperativos:
             return None
         return pid
 
+    def _rif_es_de_lubrikca(self, doc: DocumentoOperativo, rif: str) -> bool:
+        if not rif:
+            return False
+        datos_dest = (doc.validacion or {}).get("datos_destino") or {}
+        rif_dest = str(datos_dest.get("rif_destino") or "").strip()
+        if rif_dest and _mismo_rif(rif, rif_dest):
+            return True
+        return any(
+            getattr(cr, "titular_rif", "") and _mismo_rif(rif, str(cr.titular_rif))
+            for cr in self._cuentas_receptoras_activas()
+        )
+
+    def _invalidar_cache_y_sincronizar_partner(
+        self,
+        partner_id: int,
+        escritor: EscritorOdoo,
+        *,
+        rol: str = "proveedor",
+        datos: dict[str, Any] | None = None,
+    ) -> None:
+        """Limpia la caché del directorio y refleja el partner creado/usado en maestro/clientes."""
+        try:
+            from cxc.web.directorio_api import limpiar_cache_directorio
+
+            limpiar_cache_directorio()
+        except Exception:
+            pass
+        ficha: dict[str, Any] = {}
+        try:
+            ficha = escritor.leer_partner(partner_id) or {}
+        except Exception:
+            ficha = {}
+        nombre = str(ficha.get("name") or (datos or {}).get("nombre") or "").strip()
+        if not nombre:
+            return
+        try:
+            if self._repo_cxc is not None and hasattr(self._repo_cxc, "upsert_clientes"):
+                from cxc.models import Cliente
+
+                self._repo_cxc.upsert_clientes(
+                    [Cliente(cliente_id=str(partner_id), nombre=nombre, vendedor_email="")]
+                )
+        except Exception:
+            pass
+        eng = getattr(self._repo, "_engine", None)
+        if eng is not None:
+            try:
+                from cxc.contactos.repositorio import RepoContactosSQL
+                from cxc.contactos.servicio import ServicioContactos
+
+                svc_c = ServicioContactos(RepoContactosSQL(eng), engine=eng)
+                c_rank = int(ficha.get("customer_rank") or 0)
+                s_rank = int(ficha.get("supplier_rank") or 0)
+                clasif = (
+                    "ambos"
+                    if (c_rank > 0 and s_rank > 0)
+                    else ("proveedor" if (s_rank > 0 or rol == "proveedor") else "cliente")
+                )
+                svc_c.sincronizar_desde_odoo(
+                    [
+                        {
+                            "id": partner_id,
+                            "nombre": nombre,
+                            "rif": str(ficha.get("vat") or (datos or {}).get("rif") or ""),
+                            "email": str(ficha.get("email") or (datos or {}).get("email") or ""),
+                            "telefono": str(
+                                ficha.get("phone")
+                                or ficha.get("mobile")
+                                or (datos or {}).get("telefono")
+                                or ""
+                            ),
+                            "direccion": str(
+                                ficha.get("street") or (datos or {}).get("direccion") or ""
+                            ),
+                            "clasificacion": clasif,
+                            "es_borrador_telegram": False,
+                            "notas": str(ficha.get("comment") or ""),
+                        }
+                    ]
+                )
+            except Exception as exc:
+                logger.debug(
+                    "No se pudo reflejar partner #%s en contactos_maestro: %s", partner_id, exc
+                )
+
     def _resolver_cliente_pago(self, doc: DocumentoOperativo, escritor: EscritorOdoo) -> int:
         pid = self._verificar_partner_id(escritor, doc.partner_odoo_id)
         if pid is not None:
             return pid
-        if doc.rif:
+        if doc.rif and not self._rif_es_de_lubrikca(doc, doc.rif):
             ids_r = escritor.partners_por_rif(doc.rif)
             if len(ids_r) == 1:
                 return ids_r[0]
@@ -578,12 +663,6 @@ class ServicioOperativos:
                     "selecciona el cliente en el editor.",
                     ["partner_odoo_id"],
                 )
-        if doc.pedido_ref and self._repo_cxc is not None:
-            so = self._repo_cxc.get_orden(doc.pedido_ref.strip())
-            if so is not None and str(so.cliente_id).isdigit():
-                cid = int(str(so.cliente_id))
-                if escritor.leer_partner(cid) is not None:
-                    return cid
         if doc.contraparte_nombre:
             ids_n = escritor.partners_por_nombre(doc.contraparte_nombre)
             if len(ids_n) == 1:
@@ -594,6 +673,34 @@ class ServicioOperativos:
                     "en Odoo; selecciona el correcto.",
                     ["partner_odoo_id"],
                 )
+            # Respaldo insensible a acentos/espacios sobre el directorio leído de Odoo
+            nom_norm = normalizar_nombre(doc.contraparte_nombre)
+            if nom_norm:
+                contactos = _sin_lista(self._obtener_contactos)
+                exactos_dir = [
+                    c.id
+                    for c in contactos
+                    if normalizar_nombre(c.nombre) == nom_norm
+                ]
+                if len(exactos_dir) == 1 and escritor.leer_partner(exactos_dir[0]) is not None:
+                    return exactos_dir[0]
+                if len(exactos_dir) > 1:
+                    raise OperativoInvalido(
+                        f"Hay {len(exactos_dir)} contactos llamados «{doc.contraparte_nombre}» "
+                        "en Odoo; selecciona el correcto.",
+                        ["partner_odoo_id"],
+                    )
+        if doc.pedido_ref:
+            so = buscar_orden_por_ref(self._repo_cxc, doc.pedido_ref)
+            if so is not None and str(so.cliente_id).isdigit():
+                cid = int(str(so.cliente_id))
+                if escritor.leer_partner(cid) is not None:
+                    return cid
+            fn_orden = getattr(escritor, "partner_de_orden", None)
+            if callable(fn_orden):
+                encontrado = fn_orden(doc.pedido_ref)
+                if encontrado is not None:
+                    return int(encontrado[0])
         raise OperativoInvalido(
             "No pude identificar al cliente en Odoo. Edita el documento "
             "y selecciona el cliente exacto.",
@@ -673,16 +780,17 @@ class ServicioOperativos:
                 "Indica el nombre del proveedor para poder crearlo en Odoo.",
                 ["contraparte_nombre"],
             )
-        nuevo_id = escritor.crear_proveedor(
-            {
-                "nombre": doc.contraparte_nombre,
-                "rif": doc.rif or None,
-                "telefono": doc.proveedor_telefono or None,
-                "email": doc.proveedor_email or None,
-                "direccion": doc.proveedor_direccion or None,
-                "nota": NOTA_PROVEEDOR_DE_DOCUMENTO,
-            },
-            marca,
+        datos_prov = {
+            "nombre": doc.contraparte_nombre,
+            "rif": doc.rif or None,
+            "telefono": doc.proveedor_telefono or None,
+            "email": doc.proveedor_email or None,
+            "direccion": doc.proveedor_direccion or None,
+            "nota": NOTA_PROVEEDOR_DE_DOCUMENTO,
+        }
+        nuevo_id = escritor.crear_proveedor(datos_prov, marca)
+        self._invalidar_cache_y_sincronizar_partner(
+            nuevo_id, escritor, rol="proveedor", datos=datos_prov
         )
         return nuevo_id, True
 
@@ -1277,20 +1385,29 @@ class ServicioOperativos:
             self._repo.actualizar(doc.documento_id, {"estado": ERROR_ODOO, "error_odoo": str(e)})
             raise RuntimeError(str(e)) from e
 
-        actualizado = self._repo.actualizar(
-            doc.documento_id,
-            {
-                "estado": ENVIADO_ODOO,
-                "partner_odoo_id": pid,
-                "diario_id": jid,
-                "aprobado_por": actor,
-                "aprobado_en": datetime.now(),
-                "odoo_model": modelo,
-                "odoo_res_id": res_id,
-                "odoo_ref": ref,
-                "error_odoo": "",
-            },
-        )
+        campos_ok: dict[str, Any] = {
+            "estado": ENVIADO_ODOO,
+            "partner_odoo_id": pid,
+            "diario_id": jid,
+            "aprobado_por": actor,
+            "aprobado_en": datetime.now(),
+            "odoo_model": modelo,
+            "odoo_res_id": res_id,
+            "odoo_ref": ref,
+            "error_odoo": "",
+        }
+        if pid is not None and not doc.contraparte_nombre:
+            try:
+                ficha_p = escritor.leer_partner(pid) or {}
+                if ficha_p.get("name"):
+                    campos_ok["contraparte_nombre"] = str(ficha_p["name"]).strip()
+            except Exception:
+                pass
+        if doc.tipo == TIPO_PAGO and doc.pedido_ref:
+            so_norm = buscar_orden_por_ref(self._repo_cxc, doc.pedido_ref)
+            if so_norm is not None and so_norm.so_id != doc.pedido_ref:
+                campos_ok["pedido_ref"] = so_norm.so_id
+        actualizado = self._repo.actualizar(doc.documento_id, campos_ok)
         if doc.captura_id is not None and self._repo_capturas is not None:
             try:
                 self._repo_capturas.actualizar(

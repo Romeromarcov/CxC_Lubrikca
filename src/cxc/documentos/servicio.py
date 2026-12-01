@@ -1346,6 +1346,27 @@ class ServicioDocumentos:
             order_id,
             order_name,
         )
+        try:
+            from cxc.web.directorio_api import limpiar_cache_directorio
+
+            limpiar_cache_directorio()
+        except Exception:
+            pass
+        if self._repo_cxc is not None and hasattr(self._repo_cxc, "upsert_clientes"):
+            try:
+                from cxc.models import Cliente
+
+                self._repo_cxc.upsert_clientes(
+                    [
+                        Cliente(
+                            cliente_id=str(partner_id),
+                            nombre=doc.cliente_nombre,
+                            vendedor_email=doc.vendedor_email,
+                        )
+                    ]
+                )
+            except Exception:
+                pass
         campos_fin: dict[str, Any] = {
             "estado": ENVIADO_ODOO,
             "partner_odoo_id": partner_id,

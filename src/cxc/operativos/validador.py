@@ -13,7 +13,13 @@ from decimal import Decimal
 from typing import Any
 
 from cxc.bancos.diarios import DIARIOS
-from cxc.capturas.modelos import es_efectivo, normalizar_nombre, normalizar_rif
+from cxc.capturas.modelos import (
+    buscar_orden_por_ref,
+    es_efectivo,
+    normalizar_nombre,
+    normalizar_pedido_ref,
+    normalizar_rif,
+)
 from cxc.capturas.servicio import _Incompleto, resolver_diario
 from cxc.odoo.directorio import (
     ContactoOdoo,
@@ -24,6 +30,7 @@ from cxc.repositories import Repository
 
 from .cuentas_receptoras import (
     CuentaReceptora,
+    _mismo_rif,
     codigo_sudeban_de_banco,
     validar_destino_pago,
 )
@@ -116,6 +123,63 @@ def resolver_diario_opcional(
         }
     except _Incompleto:
         return None
+
+
+def _rif_es_receptor_lubrikca(
+    rif: str,
+    datos_destino: dict[str, Any],
+    cuentas_receptoras: Sequence[CuentaReceptora],
+) -> bool:
+    """Devuelve True si ``rif`` pertenece a la cuenta receptora de Lubrikca y no al cliente."""
+    if not rif:
+        return False
+    rif_dest = str(datos_destino.get("rif_destino") or "").strip()
+    if rif_dest and _mismo_rif(rif, rif_dest):
+        return True
+    return any(
+        getattr(cr, "titular_rif", "") and _mismo_rif(rif, str(cr.titular_rif))
+        for cr in cuentas_receptoras
+    )
+
+
+def _contacto_por_pedido_ref(
+    pedido_ref: str,
+    repo_cxc: Repository | None,
+    contactos: Sequence[ContactoOdoo],
+) -> tuple[dict[str, Any] | None, str]:
+    """Resuelve ``(contacto_dict, so_id_canonico)`` desde ``pedido_ref`` si existe en CxC."""
+    if repo_cxc is None or not pedido_ref:
+        return None, ""
+    so = buscar_orden_por_ref(repo_cxc, pedido_ref)
+    if so is None:
+        return None, ""
+    cid_str = str(getattr(so, "cliente_id", "") or "").strip()
+    if not cid_str.isdigit():
+        return None, so.so_id
+    cid_int = int(cid_str)
+    for c in contactos:
+        if c.id == cid_int:
+            return c.a_dict(), so.so_id
+    try:
+        cli = repo_cxc.get_cliente(cid_str)
+    except Exception:
+        cli = None
+    if cli is not None:
+        return (
+            {
+                "id": cid_int,
+                "nombre": cli.nombre,
+                "rif": "",
+                "email": "",
+                "telefono": "",
+                "ciudad": "",
+                "direccion": "",
+                "clasificacion": "cliente",
+                "clasificacion_etiqueta": "Cliente",
+            },
+            so.so_id,
+        )
+    return None, so.so_id
 
 
 def _buscar_contraparte(
@@ -217,8 +281,9 @@ def _ordenes_abiertas_cliente(
 
     cid_match: str | None = str(partner_id) if partner_id is not None else None
     if cid_match is None and pedido_ref:
+        cands_ped = {c.upper() for c in normalizar_pedido_ref(pedido_ref)}
         so = next(
-            (o for o in ordenes if o.so_id.strip().upper() == pedido_ref.strip().upper()),
+            (o for o in ordenes if o.so_id.strip().upper() in cands_ped),
             None,
         )
         if so:
@@ -391,9 +456,36 @@ def validar_documento_operativo(
                 "Zelle a cuenta de Tercero activo: selecciona la cuenta configurada del proveedor."
             )
 
+    if tipo == TIPO_PAGO and datos.get("rif") and _rif_es_receptor_lubrikca(
+        str(datos["rif"]), datos_destino, cuentas_receptoras
+    ):
+        datos["rif"] = ""
+
     faltantes = validar_campos_operativo(tipo, datos)
 
     contraparte, candidatos = _buscar_contraparte(tipo, datos, contactos_odoo)
+    if tipo == TIPO_PAGO and datos.get("pedido_ref"):
+        cli_ped, so_canon = _contacto_por_pedido_ref(
+            str(datos["pedido_ref"]), repo_cxc, contactos_odoo
+        )
+        if so_canon:
+            datos["pedido_ref"] = so_canon
+        if cli_ped is not None:
+            if contraparte is None:
+                if not datos.get("contraparte_nombre"):
+                    contraparte = cli_ped
+                    candidatos = []
+                elif not candidatos:
+                    candidatos = [cli_ped]
+                    alertas.append(
+                        f"El pedido {so_canon or datos['pedido_ref']} pertenece a "
+                        f"«{cli_ped['nombre']}» (Odoo #{cli_ped['id']})."
+                    )
+            elif int(contraparte["id"]) != int(cli_ped["id"]):
+                alertas.append(
+                    f"Nota: el pedido {so_canon or datos['pedido_ref']} está a nombre de "
+                    f"«{cli_ped['nombre']}» (Odoo #{cli_ped['id']})."
+                )
     creara_proveedor = False
 
     if tipo == TIPO_PAGO:
@@ -401,7 +493,7 @@ def validar_documento_operativo(
             alertas.append(
                 f"Hay {len(candidatos)} clientes coincidentes en Odoo; selecciona el correcto."
             )
-        elif not contraparte and not datos.get("pedido_ref") and contactos_odoo:
+        elif not contraparte and (contactos_odoo or datos.get("pedido_ref")):
             alertas.append(
                 "Cliente aún no identificado exactamente en el directorio de Odoo "
                 "(indica RIF, pedido o selecciona al aprobar)."

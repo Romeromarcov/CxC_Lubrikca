@@ -593,3 +593,54 @@ def test_reintento_manual_y_bitacora() -> None:
     ]
     items, total = svc.listar(estado="PENDIENTE", kind="pago", limit=10, offset=0)
     assert total == 1 and items[0].captura_id == c.captura_id
+
+
+def test_contacto_reutiliza_por_partner_id_o_rif_sin_duplicar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    caches_limpiados = []
+    monkeypatch.setattr(
+        "cxc.web.directorio_api.limpiar_cache_directorio",
+        lambda: caches_limpiados.append(1),
+    )
+
+    # 1) Por partner_odoo_id explícito: actualiza el existente y nunca llama create()
+    odoo_id = OdooFalso()
+    svc_id, _, _ = montar(odoo_id)
+    c_id, _ = svc_id.recibir(
+        "contacto",
+        contacto_ok(nombre="Taller Existente", partner_odoo_id=44),
+        FUENTE,
+        "k-reuso-id",
+    )
+    out_id = svc_id.procesar(c_id.captura_id)
+    assert out_id.estado == ENVIADO
+    assert out_id.odoo_ref == "res.partner:44"
+    assert out_id.resultado["reutilizado"] is True
+    assert odoo_id.creados_de("res.partner") == []
+    assert any(m == "res.partner" and ids == [44] for m, ids, _ in odoo_id.escritos)
+    assert len(caches_limpiados) >= 1
+
+    # 2) Por RIF único en Odoo: reutiliza en lugar de crear duplicado
+    def buscar_por_rif(args: list[Any], kwargs: dict[str, Any]) -> list[int]:
+        dom = args[0] if args else []
+        if any(isinstance(d, list) and d and d[0] == "ref" for d in dom):
+            return []
+        if any(isinstance(d, list) and d and d[0] == "vat" for d in dom):
+            return [77]
+        return []
+
+    odoo_rif = OdooFalso(res_partner__search=buscar_por_rif)
+    svc_rif, _, _ = montar(odoo_rif)
+    c_rif, _ = svc_rif.recibir(
+        "contacto",
+        contacto_ok(nombre="Taller Por RIF", rif="J-40111222-3"),
+        FUENTE,
+        "k-reuso-rif",
+    )
+    out_rif = svc_rif.procesar(c_rif.captura_id)
+    assert out_rif.estado == ENVIADO
+    assert out_rif.odoo_ref == "res.partner:77"
+    assert out_rif.resultado["reutilizado"] is True
+    assert odoo_rif.creados_de("res.partner") == []
+

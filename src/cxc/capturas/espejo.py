@@ -10,6 +10,7 @@ from typing import Protocol
 
 from sqlalchemy import Engine, func, select
 
+from cxc.capturas.modelos import normalizar_pedido_ref
 from cxc.db.schema import catalogo, clientes, ordenes_venta
 
 _RE_PREFIJO_COD = re.compile(r"^\[([^\]]+)\]\s*")
@@ -38,13 +39,19 @@ class EspejoSQL:
         return [str(f[0]) for f in filas]
 
     def cliente_de_orden(self, so_id: str) -> str | None:
+        cands = [c.lower() for c in normalizar_pedido_ref(so_id)]
+        if not cands:
+            return None
         with self._engine.connect() as conn:
-            fila = conn.execute(
-                select(ordenes_venta.c.cliente_id).where(
-                    func.lower(ordenes_venta.c.so_id) == so_id.strip().lower()
-                )
-            ).first()
-        return str(fila[0]) if fila is not None else None
+            for cand in cands:
+                fila = conn.execute(
+                    select(ordenes_venta.c.cliente_id).where(
+                        func.lower(ordenes_venta.c.so_id) == cand
+                    )
+                ).first()
+                if fila is not None:
+                    return str(fila[0])
+        return None
 
     def productos(self, texto: str) -> list[str]:
         """``producto_id`` (product.product) por código exacto y, si no hay, por nombre exacto."""

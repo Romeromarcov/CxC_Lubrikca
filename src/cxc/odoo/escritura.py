@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
-from cxc.capturas.modelos import clase_moneda, normalizar_rif, variantes_rif
+from cxc.capturas.modelos import clase_moneda, normalizar_pedido_ref, normalizar_rif, variantes_rif
 from cxc.config import OdooConfig
 
 logger = logging.getLogger("cxc.odoo.escritura")
@@ -565,6 +565,26 @@ class EscritorOdoo:
     def nombre_pedido(self, order_id: int) -> str:
         r = self._call("sale.order", "read", [[order_id]], {"fields": ["name"]})
         return str(r[0]["name"]) if r else ""
+
+    def partner_de_orden(self, pedido_ref: str) -> tuple[int, str, str] | None:
+        """Busca ``sale.order`` por variantes y devuelve ``(partner_id, nombre, order_name)``."""
+        cands = normalizar_pedido_ref(pedido_ref)
+        if not cands:
+            return None
+        filas = self._call(
+            "sale.order",
+            "search_read",
+            [[["name", "in", cands]]],
+            {"fields": ["id", "name", "partner_id"], "limit": 2},
+        )
+        if not filas or len(filas) != 1:
+            return None
+        p = filas[0].get("partner_id")
+        pid = self._m2o_id_val(p)
+        if pid is None:
+            return None
+        pname = str(p[1]).strip() if isinstance(p, list | tuple) and len(p) > 1 else ""
+        return pid, pname, str(filas[0].get("name") or "")
 
     def _campo_memo(self) -> str:
         campos = self.campos("account.payment")
