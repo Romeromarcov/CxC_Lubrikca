@@ -7,7 +7,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/static/styles.css?v=20261114_1">
+    <link rel="stylesheet" href="/static/styles.css?v=20261201_2">
 </head>
 <body>
     <div class="glow-container">
@@ -1510,6 +1510,7 @@
         <div id="tab-config" class="tab-panel">
             <div class="config-subnav tab-navigation" role="tablist" aria-label="Subpáginas de Configuración" style="margin-bottom:1rem;">
                 <button type="button" class="tab-btn config-subnav-btn active" data-config-subpage="descuentos">💰 Descuentos</button>
+                <button type="button" class="tab-btn config-subnav-btn" data-config-subpage="industrial">🏭 Clientes Comerciales / Industriales</button>
                 <button type="button" class="tab-btn config-subnav-btn" data-config-subpage="usuarios">👤 Usuarios</button>
                 <button type="button" class="tab-btn config-subnav-btn" data-config-subpage="listas">📋 Listas de Precio</button>
                 <button type="button" class="tab-btn config-subnav-btn" data-config-subpage="otras">⚙️ Otras (Tasas, Feriados, Auditoría Odoo)</button>
@@ -1556,6 +1557,13 @@
                                 <label title="Clasificación Comercial/Industrial de una orden (item 6): litros de líneas de categoría Industrial a partir de los cuales esa señal cuenta como cumplida. Por defecto 18.92 L, el tamaño real de una paila en el catálogo.">Umbral Volumen Industrial (litros)</label>
                                 <input type="number" id="cfg-meta-umbral-litros-industrial" min="0" step="0.01" value="18.92" required>
                             </div>
+                            <div class="form-group" style="flex:1.2">
+                                <label title="Define cómo se combinan múltiples descuentos aplicables sobre las mismas líneas">Acumulación de Descuentos</label>
+                                <select id="cfg-meta-modo-acumulacion">
+                                    <option value="cascada" selected>Efecto Cascada (sobre saldo remanente)</option>
+                                    <option value="aditivo">Suma Aditiva Directa (sobre base bruta)</option>
+                                </select>
+                            </div>
                         </div>
                         <button type="submit" class="btn-primary">💾 Guardar Ajustes Generales</button>
                     </form>
@@ -1582,9 +1590,12 @@
                     <div class="panel-header" style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:10px; margin-bottom:1rem;">
                         <div>
                             <h2 id="ru-panel-titulo">⚙️ Constructor Maestro de Reglas de Descuento y Crédito</h2>
-                            <p>Parametriza cualquier regla comercial al detalle: identidad, alcance de catálogo, tramos (cajas, pailas, litros, USD o paletas), listas/monedas, ventanas temporales, fórmula del beneficio y filtros de cartera.</p>
+                            <p>Parametriza cualquier regla comercial al detalle: identidad, tipo de cliente (Comercial vs Industrial), alcance de catálogo, tramos, listas/monedas, ventanas temporales, fórmula del beneficio y filtros de cartera.</p>
                         </div>
-                        <button type="button" id="ru-btn-cancelar-edicion" class="btn btn-secondary" onclick="window.limpiarFormularioReglaUnificada()" style="display:none; padding:0.45rem 0.9rem; font-size:0.82rem;">✖ Cancelar edición</button>
+                        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                            <span id="ru-modo-acumulacion-badge" class="state-badge" style="background:#dcfce7; color:#166534; font-weight:700; font-size:0.78rem; padding:0.35rem 0.7rem;" title="El motor evalúa descuentos en cascada y reconoce descuentos en precio, en % o en ambos sin duplicarlos">🔗 Acumulación: Efecto Cascada · Unifica Precio + %</span>
+                            <button type="button" id="ru-btn-cancelar-edicion" class="btn btn-secondary" onclick="window.limpiarFormularioReglaUnificada()" style="display:none; padding:0.45rem 0.9rem; font-size:0.82rem;">✖ Cancelar edición</button>
+                        </div>
                     </div>
                     <form id="form-regla-unificada" onsubmit="return false;">
 
@@ -1684,25 +1695,34 @@
 
                         <!-- 2. ALCANCE DE CATÁLOGO Y TIPO DE CLIENTE -->
                         <div class="ru-bloque" data-tipos="contado volumen recompra promocion producto diferencial">
-                            <h3 style="margin:1.1rem 0 .45rem; font-size:.95rem; color:#0f172a;">📦 1. Alcance de Catálogo (Producto) y Categoría del Cliente</h3>
+                            <h3 style="margin:1.1rem 0 .55rem; font-size:.95rem; color:#0f172a;">📦 1. Segmento del Cliente (Comercial / Industrial) y Alcance de Catálogo (Producto)</h3>
+                            <div class="ru-bloque" data-tipos="contado volumen recompra promocion producto" style="background:#f0fdfa; border:1px solid #99f6e4; border-radius:8px; padding:0.75rem 1rem; margin-bottom:0.85rem;">
+                                <div style="display:flex; justify-content:space-between; align-items:flex-end; flex-wrap:wrap; gap:12px;">
+                                    <div class="form-group" style="flex:1.4; min-width:260px; margin-bottom:0;">
+                                        <label style="color:#0f766e; font-weight:700;" title="Filtra si el descuento aplica a clientes Comerciales, Industriales o ambos, independiente de la categoría del producto">👤 ¿A qué tipo de CLIENTE aplica esta regla?</label>
+                                        <select id="ru-segmento-cliente" style="margin-top:4px; font-weight:600; border-color:#5eead4;">
+                                            <option value="*">👥 Todos los clientes (Comerciales e Industriales)</option>
+                                            <option value="comercial">👤 Solo Clientes Comerciales (excluye clientes Industriales)</option>
+                                            <option value="industrial">🏭 Solo Clientes Industriales (excluye clientes Comerciales)</option>
+                                        </select>
+                                    </div>
+                                    <div style="flex:1; min-width:240px;">
+                                        <small style="display:block; color:#115e59; font-size:0.78rem; line-height:1.35;">
+                                            <strong>Independiente de la categoría del producto:</strong> por ejemplo, en <em>Recompra</em> puedes elegir <strong>«Solo Clientes Comerciales»</strong> + Categoría de Producto <strong>«Todas (*)»</strong> para incluir pailas compradas por un cliente comercial y excluir clientes industriales.
+                                        </small>
+                                        <button type="button" class="btn btn-secondary" onclick="window.irACriteriosClienteIndustrial()" style="margin-top:6px; padding:0.28rem 0.65rem; font-size:0.76rem; background:#ffffff; color:#0f766e; border:1px solid #5eead4;">🏭 Configurar criterios y flags de Cliente Industrial ↗</button>
+                                    </div>
+                                </div>
+                            </div>
                             <div class="form-group-row">
                                 <div class="form-group" style="flex:1">
                                     <label>Marcas aplicables</label>
                                     <div class="m2m-ru-marca-box" style="display:flex; gap:10px; flex-wrap:wrap; margin-top:4px;">
                                         <label><input type="checkbox" class="m2m-ru-marca" value="*" checked> Todas (*)</label>
                                     </div>
-                                    <div class="ru-bloque" data-tipos="contado volumen recompra promocion producto" style="margin-top:10px;">
-                                        <label title="Diferencia clientes Comerciales vs Industriales según los parámetros configurados en esta misma pestaña">Categoría del Cliente (Comercial vs Industrial)</label>
-                                        <select id="ru-segmento-cliente" style="margin-top:4px;">
-                                            <option value="*">Todos los clientes (Comerciales e Industriales)</option>
-                                            <option value="comercial">Solo Clientes Comerciales (excluye clientes Industriales)</option>
-                                            <option value="industrial">Solo Clientes Industriales (excluye clientes Comerciales)</option>
-                                        </select>
-                                        <small style="display:block; color:#475569; margin-top:4px; font-size:0.76rem;">Ej. Recompra: «Solo Clientes Comerciales» + Categoría de Producto «Todas (*)» abarca pailas compradas por clientes comerciales y excluye clientes industriales.</small>
-                                    </div>
                                 </div>
                                 <div class="form-group" style="flex:1.5">
-                                    <label title="Categoría del producto en el catálogo de Odoo (ej. Cajas Comerciales vs Pailas/Tambores Industriales)">Categoría de Producto (Catálogo Odoo)</label>
+                                    <label title="Categoría del producto en el catálogo de Odoo (ej. Cajas Comerciales vs Pailas/Tambores Industriales)">📦 Categoría de Producto (Catálogo Odoo)</label>
                                     <div class="m2m-ru-madre-box" style="display:flex; gap:10px; flex-wrap:wrap; margin-top:4px;">
                                         <label><input type="checkbox" class="m2m-ru-madre" value="Comercial"> Productos Comerciales</label>
                                         <label><input type="checkbox" class="m2m-ru-madre" value="Industrial"> Productos Industriales (Pailas/Tambores)</label>
@@ -2057,7 +2077,7 @@
                                 <tr>
                                     <th>ID / Estrategia</th>
                                     <th>Marcas (M2M)</th>
-                                    <th>Categorías / Pres. (M2M)</th>
+                                    <th>Cat. Producto / Cliente</th>
                                     <th>Tramo (Min - Max)</th>
                                     <th>Unidad</th>
                                     <th>Beneficio / %</th>
@@ -2200,57 +2220,75 @@
                 </section>
 
                 <!-- Parámetros para Diferenciar Clientes Comerciales vs Industriales -->
-                <section class="config-card card" data-subpage="descuentos" id="clasificacion-industrial-params-card" style="grid-column: 1 / span 2; border-top: 4px solid #0f766e; background: linear-gradient(180deg, #f0fdfa 0%, #ffffff 100%);">
+                <section class="config-card card" data-subpage="descuentos industrial" id="clasificacion-industrial-params-card" style="grid-column: 1 / span 2; border-top: 4px solid #0f766e; background: linear-gradient(180deg, #f0fdfa 0%, #ffffff 100%);">
                     <div class="panel-header">
-                        <h2>🏭 Parámetros para Diferenciar Clientes Comerciales vs Industriales</h2>
-                        <p>Define cómo el sistema y el Motor de Descuentos determinan si un cliente/orden pertenece al segmento <strong>Industrial</strong> o <strong>Comercial</strong>. Por defecto se requieren al menos <strong>2 de las 4 señales</strong> activas (así un cliente comercial que compra una paila solo activa 1 señal y sigue siendo Comercial).</p>
+                        <h2>🏭 Criterios y Flags para Calificar un Cliente / Orden como Industrial vs Comercial</h2>
+                        <p>Elige <strong>cuáles de los 4 criterios (flags)</strong> se evalúan y <strong>cuántos de ellos deben cumplirse</strong> para que el cliente/orden califique como <strong>Industrial</strong> (si cumple menos, califica como <strong>Comercial</strong>). Así, por ejemplo, un cliente comercial que compra una paila solo activa 1 flag y sigue siendo Comercial.</p>
                     </div>
                     <form id="form-clasificacion-industrial-params" onsubmit="return false;">
-                        <div class="form-group-row">
-                            <div class="form-group" style="flex:1">
-                                <label>Señales mínimas requeridas para clasificar como Cliente Industrial</label>
-                                <select id="cfg-ind-criterios-minimos">
-                                    <option value="1">Al menos 1 señal activa</option>
-                                    <option value="2" selected>Al menos 2 señales activas (Estándar Lubrikca)</option>
-                                    <option value="3">Al menos 3 señales activas</option>
-                                    <option value="4">Las 4 señales activas</option>
+                        <div style="margin-top:0.25rem; margin-bottom:0.9rem;">
+                            <label style="display:block; font-weight:700; font-size:0.88rem; color:#0f172a; margin-bottom:0.5rem;">Paso 1 — Selecciona qué criterios (flags) cuentan para evaluar si es Industrial:</label>
+                            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(265px, 1fr)); gap:0.65rem 1.1rem;">
+                                <label style="display:flex; align-items:flex-start; gap:8px; font-size:0.86rem; background:#fff; border:1px solid #99f6e4; padding:0.65rem 0.8rem; border-radius:8px; cursor:pointer;">
+                                    <input type="checkbox" id="cfg-ind-usar-cliente" checked onchange="window.actualizarResumenCriteriosIndustrialUI()" style="margin-top:3px; width:16px; height:16px;">
+                                    <span>
+                                        <strong>Flag 1: Cliente marcado como Industrial</strong>
+                                        <small id="cfg-ind-stat-clientes" style="display:block; color:#0f766e; font-weight:600; margin-top:2px;"></small>
+                                        <small style="display:block; color:#64748b; font-size:0.75rem;">Editable en la tabla «Clasificación de Clientes» aquí abajo.</small>
+                                    </span>
+                                </label>
+                                <label style="display:flex; align-items:flex-start; gap:8px; font-size:0.86rem; background:#fff; border:1px solid #99f6e4; padding:0.65rem 0.8rem; border-radius:8px; cursor:pointer;">
+                                    <input type="checkbox" id="cfg-ind-usar-vendedor" checked onchange="window.actualizarResumenCriteriosIndustrialUI()" style="margin-top:3px; width:16px; height:16px;">
+                                    <span>
+                                        <strong>Flag 2: Vendedor marcado como Industrial</strong>
+                                        <small id="cfg-ind-stat-vendedores" style="display:block; color:#0f766e; font-weight:600; margin-top:2px;"></small>
+                                        <small style="display:block; color:#64748b; font-size:0.75rem;">Editable en la tabla «Vendedores» aquí abajo.</small>
+                                    </span>
+                                </label>
+                                <label style="display:flex; align-items:flex-start; gap:8px; font-size:0.86rem; background:#fff; border:1px solid #99f6e4; padding:0.65rem 0.8rem; border-radius:8px; cursor:pointer;">
+                                    <input type="checkbox" id="cfg-ind-usar-lista" checked onchange="window.actualizarResumenCriteriosIndustrialUI()" style="margin-top:3px; width:16px; height:16px;">
+                                    <span>
+                                        <strong>Flag 3: Lista de precios marcada como Industrial</strong>
+                                        <small id="cfg-ind-stat-listas" style="display:block; color:#0f766e; font-weight:600; margin-top:2px;"></small>
+                                        <small style="display:block; color:#64748b; font-size:0.75rem;">Según el Mapeo en la pestaña «Listas de Precio».</small>
+                                    </span>
+                                </label>
+                                <label style="display:flex; align-items:flex-start; gap:8px; font-size:0.86rem; background:#fff; border:1px solid #99f6e4; padding:0.65rem 0.8rem; border-radius:8px; cursor:pointer;">
+                                    <input type="checkbox" id="cfg-ind-usar-volumen" checked onchange="window.actualizarResumenCriteriosIndustrialUI()" style="margin-top:3px; width:16px; height:16px;">
+                                    <span>
+                                        <strong>Flag 4: Litros de productos Industriales ≥ umbral</strong>
+                                        <small style="display:block; color:#64748b; font-size:0.75rem; margin-top:2px;">Suma solo líneas de categoría de producto Industrial (ej. 18.92 L = 1 paila).</small>
+                                    </span>
+                                </label>
+                            </div>
+                        </div>
+                        <div class="form-group-row" style="align-items:flex-end;">
+                            <div class="form-group" style="flex:1.2">
+                                <label style="font-weight:700; color:#0f172a;">Paso 2 — ¿Cuántos de esos flags deben cumplirse para calificar como Industrial?</label>
+                                <select id="cfg-ind-criterios-minimos" onchange="window.actualizarResumenCriteriosIndustrialUI()" style="font-weight:600;">
+                                    <option value="1">Al menos 1 flag cumplido (basta cualquiera de los seleccionados)</option>
+                                    <option value="2" selected>Al menos 2 flags cumplidos (Estándar Lubrikca)</option>
+                                    <option value="3">Al menos 3 flags cumplidos</option>
+                                    <option value="4">Los 4 flags cumplidos simultáneamente</option>
                                 </select>
                             </div>
-                            <div class="form-group" style="flex:1">
-                                <label>Umbral de litros en productos de categoría Industrial <small style="font-weight:400;opacity:.7">(ej. 18.92 L = 1 paila)</small></label>
-                                <input type="number" id="cfg-ind-umbral-litros" step="0.01" min="0" value="18.92">
+                            <div class="form-group" style="flex:0.9">
+                                <label>Umbral de litros para el Flag 4 <small style="font-weight:400;opacity:.7">(ej. 18.92 L = 1 paila)</small></label>
+                                <input type="number" id="cfg-ind-umbral-litros" step="0.01" min="0" value="18.92" oninput="window.actualizarResumenCriteriosIndustrialUI()">
                             </div>
                         </div>
-                        <div style="margin-top:0.5rem; margin-bottom:0.85rem;">
-                            <label style="display:block; font-weight:600; font-size:0.86rem; margin-bottom:0.45rem;">Señales habilitadas en la evaluación:</label>
-                            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:0.55rem 1.2rem;">
-                                <label style="display:flex; align-items:center; gap:8px; font-size:0.86rem; background:#fff; border:1px solid #cbd5e1; padding:0.5rem 0.75rem; border-radius:8px;">
-                                    <input type="checkbox" id="cfg-ind-usar-cliente" checked>
-                                    <span><strong>1. Cliente marcado como Industrial</strong> <small id="cfg-ind-stat-clientes" style="color:#0f766e;"></small></span>
-                                </label>
-                                <label style="display:flex; align-items:center; gap:8px; font-size:0.86rem; background:#fff; border:1px solid #cbd5e1; padding:0.5rem 0.75rem; border-radius:8px;">
-                                    <input type="checkbox" id="cfg-ind-usar-vendedor" checked>
-                                    <span><strong>2. Vendedor marcado como Industrial</strong> <small id="cfg-ind-stat-vendedores" style="color:#0f766e;"></small></span>
-                                </label>
-                                <label style="display:flex; align-items:center; gap:8px; font-size:0.86rem; background:#fff; border:1px solid #cbd5e1; padding:0.5rem 0.75rem; border-radius:8px;">
-                                    <input type="checkbox" id="cfg-ind-usar-lista" checked>
-                                    <span><strong>3. Lista de precios marcada como Industrial</strong> <small id="cfg-ind-stat-listas" style="color:#0f766e;"></small></span>
-                                </label>
-                                <label style="display:flex; align-items:center; gap:8px; font-size:0.86rem; background:#fff; border:1px solid #cbd5e1; padding:0.5rem 0.75rem; border-radius:8px;">
-                                    <input type="checkbox" id="cfg-ind-usar-volumen" checked>
-                                    <span><strong>4. Volumen de productos Industriales ≥ umbral (L)</strong></span>
-                                </label>
-                            </div>
+                        <div id="cfg-ind-live-resumen" style="margin:0.5rem 0 0.85rem; padding:0.65rem 0.9rem; background:#ecfdf5; border:1px solid #a7f3d0; border-radius:8px; font-size:0.84rem; color:#065f46;">
+                            Regla activa: evaluando <strong>4 criterios</strong>; califica como <strong>🏭 Industrial</strong> al cumplir <strong>al menos 2 de 4</strong> flags (en caso contrario: <strong>👤 Comercial</strong>).
                         </div>
                         <div style="display:flex; align-items:center; gap:0.75rem; flex-wrap:wrap;">
-                            <button type="button" class="btn btn-primary" onclick="window.guardarParametrosClasificacionIndustrial()" style="background:#0f766e;">💾 Guardar parámetros industriales</button>
+                            <button type="button" class="btn btn-primary" onclick="window.guardarParametrosClasificacionIndustrial()" style="background:#0f766e;">💾 Guardar criterios y cantidad de flags</button>
                             <span id="cfg-ind-params-msg" style="font-size:0.85rem;"></span>
                         </div>
                     </form>
                 </section>
 
                 <!-- Vendedores (item 6, clasificacion Comercial/Industrial) -->
-                <section class="config-card card" data-subpage="descuentos" style="grid-column: 1 / span 2; border-top: 3px solid #0f766e;">
+                <section class="config-card card" data-subpage="descuentos industrial" style="grid-column: 1 / span 2; border-top: 3px solid #0f766e;">
                     <div class="panel-header">
                         <h2>🏭 Vendedores</h2>
                         <p>Marca qué vendedores son "industriales" -- una de las cuatro señales de la clasificación Comercial/Industrial de una orden (item 6). Sin campo en Odoo: se llena y edita solo desde acá. La lista incluye todo vendedor visto en Clientes/Órdenes/Pagos, aunque nunca se haya marcado.</p>
@@ -2275,7 +2313,7 @@
                 </section>
 
                 <!-- Clasificación de Clientes (item 6, clasificacion Comercial/Industrial) -->
-                <section class="config-card card" data-subpage="descuentos" style="grid-column: 1 / span 2; border-top: 3px solid #0f766e;">
+                <section class="config-card card" data-subpage="descuentos industrial" style="grid-column: 1 / span 2; border-top: 3px solid #0f766e;">
                     <div class="panel-header">
                         <h2>🏭 Clasificación de Clientes</h2>
                         <p>Marca qué clientes son "industriales" -- otra de las cuatro señales de la clasificación Comercial/Industrial de una orden (item 6). Sin campo en Odoo: se llena y edita solo desde acá.</p>
@@ -3052,8 +3090,8 @@
             </div>
         </div>
 
-    <script src="/static/app.js?v=20261201_1"></script>
-    <script src="/static/js/ajustes_descuentos_odoo.js?v=20261130_2"></script>
+    <script src="/static/app.js?v=20261201_2"></script>
+    <script src="/static/js/ajustes_descuentos_odoo.js?v=20261201_2"></script>
 
         <!-- Detalle de reglas: de qué regla viene cada peso del descuento
              sugerido. Antes el motor solo guardaba el "origen" y con cinco

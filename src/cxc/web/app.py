@@ -2259,9 +2259,8 @@ class MetaRequest(BaseModel):
     fallback_industrial_ajuste_pct: float = 0.04
     # Ítem 6 (clasificación Comercial/Industrial, septiembre 2026): litros
     # de líneas industriales a partir de los cuales esa señal cuenta.
-    umbral_litros_clasificacion_industrial: float = Field(
-        default=18.92, ge=0, allow_inf_nan=False
-    )
+    umbral_litros_clasificacion_industrial: float = Field(default=18.92, ge=0, allow_inf_nan=False)
+    modo_acumulacion_descuentos: str = "cascada"
 
 
 class FilaMapeoRequest(BaseModel):
@@ -7665,9 +7664,9 @@ async def get_config_meta():
         if "fallback_industrial_ajuste_pct" not in meta:
             meta["fallback_industrial_ajuste_pct"] = str(_AJUSTE_INDUSTRIAL_PCT_DEFAULT)
         if "umbral_litros_clasificacion_industrial" not in meta:
-            meta["umbral_litros_clasificacion_industrial"] = str(
-                UMBRAL_LITROS_INDUSTRIAL_DEFAULT
-            )
+            meta["umbral_litros_clasificacion_industrial"] = str(UMBRAL_LITROS_INDUSTRIAL_DEFAULT)
+        if "modo_acumulacion_descuentos" not in meta:
+            meta["modo_acumulacion_descuentos"] = "cascada"
         return meta
     except Exception as e:
         traceback.print_exc(file=sys.stderr)
@@ -7684,9 +7683,11 @@ async def post_config_meta(req: MetaRequest):
         repo.set_config("marca_fallback", req.marca_fallback or "GLOBAL OIL")
         set_marca_fallback(req.marca_fallback)
         set_ajuste_industrial_pct(Decimal(str(req.fallback_industrial_ajuste_pct)), repo)
-        set_umbral_litros_industrial(
-            Decimal(str(req.umbral_litros_clasificacion_industrial)), repo
-        )
+        set_umbral_litros_industrial(Decimal(str(req.umbral_litros_clasificacion_industrial)), repo)
+        modo_ac = (req.modo_acumulacion_descuentos or "cascada").strip().lower()
+        if modo_ac in ("cascada", "aditivo"):
+            repo.set_config("modo_acumulacion_descuentos", modo_ac)
+        repo.invalidate_cache()
 
         return {"status": "success", "message": "Ajustes globales actualizados correctamente."}
     except Exception as e:
@@ -17194,6 +17195,8 @@ def _get_ventas_sync(
                     # Rebaja hecha en el precio de la factura (tercer canal)
                     # y el excedente que ninguna regla justifica.
                     "rebaja_en_precio": round(rebaja_en_precio, 2),
+                    "rebaja_en_precio_orden": round(rebaja_en_precio_orden, 2),
+                    "rebaja_en_precio_factura": round(rebaja_en_precio_factura, 2),
                     "venta_bajo_lista": venta_bajo_lista,
                     "tiene_saldo_a_favor": tiene_saldo_a_favor,
                     # Fase 4: estatus de pago -- "pagada"/"parcial"/"sin_pago"

@@ -37,10 +37,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
     function applyConfigSubpage(subpage) {
         configSubpageSections.forEach((section) => {
-            section.classList.toggle(
-                "config-subpage-hidden",
-                section.getAttribute("data-subpage") !== subpage
-            );
+            const tokens = (section.getAttribute("data-subpage") || "").split(/\s+/).filter(Boolean);
+            section.classList.toggle("config-subpage-hidden", !tokens.includes(subpage));
         });
         configSubnavButtons.forEach((btn) => {
             btn.classList.toggle("active", btn.getAttribute("data-config-subpage") === subpage);
@@ -49,6 +47,13 @@ document.addEventListener("DOMContentLoaded", () => {
             sessionStorage.setItem("cxc_config_subpage", subpage);
         } catch (_e) {
             // sessionStorage no disponible (modo privado, etc.) -- no es crítico.
+        }
+        if (subpage === "industrial") {
+            if (typeof window.loadParametrosClasificacionIndustrial === "function") {
+                window.loadParametrosClasificacionIndustrial();
+            }
+            if (typeof window.loadVendedores === "function") window.loadVendedores();
+            if (typeof window.loadClasificacionClientes === "function") window.loadClasificacionClientes();
         }
     }
 
@@ -66,6 +71,11 @@ document.addEventListener("DOMContentLoaded", () => {
         }
         applyConfigSubpage(initialSubpage);
     }
+    window.irACriteriosClienteIndustrial = function () {
+        applyConfigSubpage("industrial");
+        const card = document.getElementById("clasificacion-industrial-params-card");
+        if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
+    };
 
     // Elements - KPIs
     const kpiCobrables = document.getElementById("kpi-cobrables");
@@ -2219,6 +2229,39 @@ document.addEventListener("DOMContentLoaded", () => {
         const valLabel = (v) => v === 'ok' ? '✓ OK' : (v === 'discrepancia_menor' ? '~ Menor' : '⚠ Discrepancia');
         const difColor = item.diferencia > 0.05 ? "#b91c1c" : (item.diferencia < -0.05 ? "#0369a1" : "#059669");
 
+        const ciDet = item.clasificacion_ci_detalle || {};
+        const esIndOrden = String(item.clasificacion_comercial_industrial || "").toLowerCase() === "industrial";
+        const flagsActivos = [];
+        if (ciDet.cliente_industrial) flagsActivos.push("Cliente industrial");
+        if (ciDet.vendedor_industrial) flagsActivos.push("Vendedor industrial");
+        if (ciDet.lista_industrial) flagsActivos.push("Lista industrial");
+        if (ciDet.volumen_industrial) flagsActivos.push(`Volumen ind. (${Number(ciDet.litros_industriales || 0).toFixed(1)}L ≥ ${Number(ciDet.umbral_litros || 18.92).toFixed(2)}L)`);
+        const nFlagsOrden = ciDet.criterios_cumplidos != null ? ciDet.criterios_cumplidos : flagsActivos.length;
+        const ciTitle = flagsActivos.length > 0
+            ? `Flags cumplidos (${nFlagsOrden}): ${flagsActivos.join(" · ")}`
+            : "0 flags industriales cumplidos -> Cliente Comercial";
+        const ciBadge = esIndOrden
+            ? `<span class="state-badge" style="background:#ccfbf1;color:#0f766e;font-weight:700;">🏭 Industrial (${nFlagsOrden} flag${nFlagsOrden === 1 ? '' : 's'})</span>`
+            : `<span class="state-badge" style="background:#dbeafe;color:#1e40af;font-weight:700;">👤 Comercial (${nFlagsOrden} flag${nFlagsOrden === 1 ? '' : 's'})</span>`;
+
+        const rebOrden = Number(item.rebaja_en_precio_orden || 0);
+        const pctOrden = Number(item.descuento_aplicado_orden || 0);
+        const totDescOrdenDoc = pctOrden + rebOrden;
+        const brutaOrdenBase = (item.venta_bruta_real || 0) + totDescOrdenDoc;
+        const pctOrdenTotal = brutaOrdenBase > 0 ? (totDescOrdenDoc / brutaOrdenBase) : null;
+        const notaCanalOrden = rebOrden > 0.01 && pctOrden > 0.01
+            ? `<div style="font-size:0.7rem;color:#0f766e;">(${fmt(rebOrden)} precio + ${fmt(pctOrden)} %)</div>`
+            : (rebOrden > 0.01 ? `<div style="font-size:0.7rem;color:#0f766e;">(en precio)</div>` : "");
+
+        const rebFact = Number(item.rebaja_en_precio_factura || 0);
+        const pctFact = Number(item.descuento_aplicado_factura || 0);
+        const totDescFactDoc = pctFact + rebFact;
+        const brutaFactBase = (item.total_facturado_antes_impuestos || 0) + totDescFactDoc;
+        const pctFactTotal = brutaFactBase > 0 ? (totDescFactDoc / brutaFactBase) : null;
+        const notaCanalFact = rebFact > 0.01 && pctFact > 0.01
+            ? `<div style="font-size:0.7rem;color:#0f766e;">(${fmt(rebFact)} precio + ${fmt(pctFact)} %)</div>`
+            : (rebFact > 0.01 ? `<div style="font-size:0.7rem;color:#0f766e;">(en precio)</div>` : "");
+
         const campo = (label, valorHtml, title) => `
             <div style="min-width:150px;" ${title ? `title="${title}"` : ''}>
                 <div style="font-size:0.72rem;color:#64748b;text-transform:uppercase;letter-spacing:0.03em;">${label}</div>
@@ -2259,6 +2302,7 @@ document.addEventListener("DOMContentLoaded", () => {
         cont.innerHTML = `
             <div style="display:flex;flex-wrap:wrap;gap:0.9rem 1.5rem;padding:0.85rem 1rem;background:#f8fafc;border-radius:10px;border:1px solid hsl(var(--border-card));margin-bottom:0.25rem;">
                 ${campo('Vendedor', item.vendedor || 'Sin Vendedor')}
+                ${campo('Segmento Cliente', ciBadge, ciTitle)}
                 ${campo('Fecha de orden', item.fecha || '—')}
                 ${campo('Lista aplicada', item.lista_aplicada_label || '—', item.lista_aplicada ?? '')}
                 ${campo('Validación Orden', `<span style="color:${valColor(item.descuento_validacion_orden)};font-weight:600;">${valLabel(item.descuento_validacion_orden)}</span>`)}
@@ -2303,8 +2347,8 @@ document.addEventListener("DOMContentLoaded", () => {
                         </tr>
                         <tr>
                             <td>Real Orden${refBadge('orden')}</td>
-                            <td style="text-align:right">${fmt(item.venta_bruta_real + (item.descuento_aplicado_orden || 0))}</td>
-                            <td style="text-align:right">${descMontoPct(item.descuento_aplicado_orden, item.descuento_aplicado_orden_pct)}</td>
+                            <td style="text-align:right">${fmt(brutaOrdenBase)}</td>
+                            <td style="text-align:right">${descMontoPct(totDescOrdenDoc, pctOrdenTotal)}${notaCanalOrden}</td>
                             <td style="text-align:right">${fmt(item.venta_bruta_real)}</td>
                             <td style="text-align:right"><strong>${fmt(item.venta_neta_real)}</strong></td>
                             <td style="text-align:right">${fmt(item.monto_pagado_factura_odoo)}</td>
@@ -2313,8 +2357,8 @@ document.addEventListener("DOMContentLoaded", () => {
                         </tr>
                         <tr>
                             <td>Real Factura${refBadge('factura')}</td>
-                            <td style="text-align:right">${fmt(item.total_facturado_antes_impuestos + (item.descuento_aplicado_factura || 0))}</td>
-                            <td style="text-align:right">${descMontoPct(item.descuento_aplicado_factura, item.descuento_aplicado_factura_pct)}</td>
+                            <td style="text-align:right">${fmt(brutaFactBase)}</td>
+                            <td style="text-align:right">${descMontoPct(totDescFactDoc, pctFactTotal)}${notaCanalFact}</td>
                             <td style="text-align:right">${fmt(item.total_facturado_antes_impuestos)}</td>
                             <td style="text-align:right"><strong>${fmt(item.total_facturado_neto)}</strong></td>
                             <td style="text-align:right">${fmt(item.monto_pagado_factura_odoo)}</td>
@@ -2551,7 +2595,16 @@ document.addEventListener("DOMContentLoaded", () => {
         body.innerHTML = '<p class="table-empty">Cargando líneas...</p>';
         modal.style.display = "flex";
         _detalleOrdenData = null;
-        _renderDetalleOrdenResumen(ventasData.find(it => it.so_id === soId));
+        let itemResumen = Array.isArray(ventasData) ? ventasData.find(it => it.so_id === soId) : null;
+        if (!itemResumen && typeof loadVentas === "function") {
+            try {
+                await loadVentas();
+                itemResumen = Array.isArray(ventasData) ? ventasData.find(it => it.so_id === soId) : null;
+            } catch (_e) {
+                // ignorar si no está disponible
+            }
+        }
+        _renderDetalleOrdenResumen(itemResumen);
         _renderDetalleOrdenDescuentos(soId, null);
 
         try {
@@ -2776,6 +2829,17 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     }
 
+    function _actualizarBadgeModoAcumulacionUI(modo) {
+        const badge = document.getElementById("ru-modo-acumulacion-badge");
+        if (!badge) return;
+        const esAditivo = String(modo || "").trim().toLowerCase() === "aditivo";
+        badge.textContent = esAditivo
+            ? "➕ Acumulación: Suma Aditiva · Unifica Precio + %"
+            : "🔗 Acumulación: Efecto Cascada · Unifica Precio + %";
+        badge.style.background = esAditivo ? "#e0f2fe" : "#dcfce7";
+        badge.style.color = esAditivo ? "#0369a1" : "#166534";
+    }
+
     // Load general Settings meta variables
     async function loadSettingsMeta() {
         try {
@@ -2787,6 +2851,10 @@ document.addEventListener("DOMContentLoaded", () => {
                 if (cfgMetaMarcaFallback) cfgMetaMarcaFallback.value = data.marca_fallback || "GLOBAL OIL";
                 if (cfgMetaAjusteIndustrial) cfgMetaAjusteIndustrial.value = data.fallback_industrial_ajuste_pct || 0.04;
                 if (cfgMetaUmbralLitrosIndustrial) cfgMetaUmbralLitrosIndustrial.value = data.umbral_litros_clasificacion_industrial || 18.92;
+                const selAcum = document.getElementById("cfg-meta-modo-acumulacion");
+                const modoAc = String(data.modo_acumulacion_descuentos || "cascada").trim().toLowerCase();
+                if (selAcum) selAcum.value = modoAc === "aditivo" ? "aditivo" : "cascada";
+                _actualizarBadgeModoAcumulacionUI(modoAc);
             }
         } catch (err) {
             console.error("Error loading settings meta:", err);
@@ -2797,12 +2865,15 @@ document.addEventListener("DOMContentLoaded", () => {
     if (settingsForm) {
         settingsForm.addEventListener("submit", async (e) => {
             e.preventDefault();
+            const selAcum = document.getElementById("cfg-meta-modo-acumulacion");
+            const modoAcVal = selAcum ? selAcum.value : "cascada";
             const payload = {
                 cash_window_business_days: parseInt(cfgMetaDays.value),
                 descuento_recompra: parseFloat(cfgMetaRecompra.value),
                 marca_fallback: (cfgMetaMarcaFallback?.value || "GLOBAL OIL").trim(),
                 fallback_industrial_ajuste_pct: parseFloat(cfgMetaAjusteIndustrial?.value || "0.04"),
-                umbral_litros_clasificacion_industrial: parseFloat(cfgMetaUmbralLitrosIndustrial?.value || "18.92")
+                umbral_litros_clasificacion_industrial: parseFloat(cfgMetaUmbralLitrosIndustrial?.value || "18.92"),
+                modo_acumulacion_descuentos: modoAcVal,
             };
 
             try {
@@ -3221,6 +3292,47 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     window.loadClasificacionClientes = loadClasificacionClientes;
 
+    window.actualizarResumenCriteriosIndustrialUI = function () {
+        const resBox = document.getElementById("cfg-ind-live-resumen");
+        const selMin = document.getElementById("cfg-ind-criterios-minimos");
+        const inpUmb = document.getElementById("cfg-ind-umbral-litros");
+        const cCli = document.getElementById("cfg-ind-usar-cliente");
+        const cVen = document.getElementById("cfg-ind-usar-vendedor");
+        const cLis = document.getElementById("cfg-ind-usar-lista");
+        const cVol = document.getElementById("cfg-ind-usar-volumen");
+        if (!resBox || !selMin) return;
+
+        const umb = parseFloat(inpUmb ? inpUmb.value : "18.92") || 18.92;
+        const nombres = [];
+        if (!cCli || cCli.checked) nombres.push("Cliente marcado Industrial");
+        if (!cVen || cVen.checked) nombres.push("Vendedor marcado Industrial");
+        if (!cLis || cLis.checked) nombres.push("Lista Industrial");
+        if (!cVol || cVol.checked) nombres.push(`Litros Industriales ≥ ${umb.toFixed(2)} L`);
+
+        const totalHabilitados = nombres.length;
+        Array.from(selMin.options).forEach((opt) => {
+            const v = parseInt(opt.value, 10);
+            opt.disabled = totalHabilitados > 0 && v > totalHabilitados;
+        });
+        let minReq = parseInt(selMin.value, 10) || 2;
+        if (totalHabilitados > 0 && minReq > totalHabilitados) {
+            minReq = totalHabilitados;
+            selMin.value = String(minReq);
+        }
+
+        if (totalHabilitados === 0) {
+            resBox.style.background = "#fef2f2";
+            resBox.style.borderColor = "#fecaca";
+            resBox.style.color = "#991b1b";
+            resBox.innerHTML = "⚠️ <strong>Sin flags seleccionados:</strong> ningún cliente/orden calificará como Industrial (todos se evaluarán como <strong>👤 Comerciales</strong>).";
+        } else {
+            resBox.style.background = "#ecfdf5";
+            resBox.style.borderColor = "#a7f3d0";
+            resBox.style.color = "#065f46";
+            resBox.innerHTML = `✅ <strong>Regla activa:</strong> evaluando <strong>${totalHabilitados}</strong> flag${totalHabilitados === 1 ? "" : "s"} (${nombres.join(" · ")}); califica como <strong>🏭 Industrial</strong> al cumplir <strong>al menos ${minReq} de ${totalHabilitados}</strong> (si cumple menos: <strong>👤 Comercial</strong>).`;
+        }
+    };
+
     async function loadParametrosClasificacionIndustrial() {
         const card = document.getElementById("clasificacion-industrial-params-card");
         if (!card) return;
@@ -3236,17 +3348,22 @@ document.addEventListener("DOMContentLoaded", () => {
             const cVol = document.getElementById("cfg-ind-usar-volumen");
             if (selMin && d.criterios_minimos != null) selMin.value = String(d.criterios_minimos);
             if (inpUmb && d.umbral_litros != null) inpUmb.value = String(d.umbral_litros);
+            if (cfgMetaUmbralLitrosIndustrial && d.umbral_litros != null) {
+                cfgMetaUmbralLitrosIndustrial.value = String(d.umbral_litros);
+            }
             if (cCli) cCli.checked = d.usar_cliente !== false;
             if (cVen) cVen.checked = d.usar_vendedor !== false;
             if (cLis) cLis.checked = d.usar_lista !== false;
             if (cVol) cVol.checked = d.usar_volumen !== false;
+            if (d.modo_acumulacion) _actualizarBadgeModoAcumulacionUI(d.modo_acumulacion);
             const rs = d.resumen_senales || {};
             const stCli = document.getElementById("cfg-ind-stat-clientes");
             const stVen = document.getElementById("cfg-ind-stat-vendedores");
             const stLis = document.getElementById("cfg-ind-stat-listas");
-            if (stCli) stCli.textContent = `(${rs.clientes_marcados_industrial || 0} marcados)`;
-            if (stVen) stVen.textContent = `(${rs.vendedores_marcados_industrial || 0} marcados)`;
-            if (stLis) stLis.textContent = `(${rs.listas_marcadas_industrial || 0} listas)`;
+            if (stCli) stCli.textContent = `(${rs.clientes_marcados_industrial || 0} clientes marcados hoy)`;
+            if (stVen) stVen.textContent = `(${rs.vendedores_marcados_industrial || 0} vendedores marcados hoy)`;
+            if (stLis) stLis.textContent = `(${rs.listas_marcadas_industrial || 0} listas industriales activas)`;
+            window.actualizarResumenCriteriosIndustrialUI();
         } catch (err) {
             console.error("Error cargando parámetros de clasificación industrial:", err);
         }
@@ -3974,6 +4091,9 @@ document.addEventListener("DOMContentLoaded", () => {
             espArr.push("Base: Subtotal sin IVA (calificables)");
         }
         if (r.tope_usd && Number(r.tope_usd) > 0) espArr.push(`Tope: $${Number(r.tope_usd).toFixed(2)}`);
+        const segCli = String(r.segmento_cliente || "*").trim().toLowerCase();
+        if (segCli === "comercial") espArr.push("Cliente: Solo Comerciales");
+        else if (segCli === "industrial") espArr.push("Cliente: Solo Industriales");
         if (r.productos && r.productos !== "*") espArr.push(`SKUs: ${r.productos}`);
         if (r.clientes_aplicables) espArr.push(`Clientes: ${r.clientes_aplicables}`);
         if (r.ordenes_aplicables) espArr.push(`Órdenes: ${r.ordenes_aplicables}`);
@@ -4010,11 +4130,20 @@ document.addEventListener("DOMContentLoaded", () => {
             }
         }
 
+        const esReglaDif = tabla === "DescuentosDiferencialCambiario" || r.tipo_regla === "bcv_completo" || Boolean(r.tipo_diferencial);
+        const clienteSegBadge = esReglaDif
+            ? ""
+            : (segCli === "comercial"
+                ? `<div style="margin-top:4px;"><span class="state-badge" style="background:#dbeafe; color:#1e40af; font-weight:700; font-size:0.72rem;">👤 Cliente: Comercial</span></div>`
+                : (segCli === "industrial"
+                    ? `<div style="margin-top:4px;"><span class="state-badge" style="background:#ccfbf1; color:#0f766e; font-weight:700; font-size:0.72rem;">🏭 Cliente: Industrial</span></div>`
+                    : `<div style="margin-top:4px;"><span class="state-badge" style="background:#f1f5f9; color:#475569; font-size:0.7rem;">👥 Cliente: Todos</span></div>`));
+
         const subNombre = r.descripcion || r.etiqueta || r.tipo_nombre || r.nombre || tabla;
         row.innerHTML = `
             <td><strong>${r.regla_id || 'REGLA'}</strong>${r.etiqueta ? ` <span class="state-badge" style="background:#dcfce7;color:#166534;font-size:0.7rem;">${r.etiqueta}</span>` : ''}<br><small style="color:var(--text-muted)">${subNombre}</small></td>
             <td><span class="state-badge" style="background:#e0f2fe; color:#0369a1; font-weight:600;">${r.marca || '*'}</span></td>
-            <td><span class="state-badge" style="background:#fef3c7; color:#92400e; font-weight:600;">${r.categoria || r.categorias_aplica || '*'}</span></td>
+            <td><span class="state-badge" style="background:#fef3c7; color:#92400e; font-weight:600;">📦 ${r.categoria || r.categorias_aplica || '*'}</span>${clienteSegBadge}</td>
             <td><strong>${tramoText}</strong></td>
             <td><span class="state-badge" style="background:#f3f4f6; color:#374151;">${unidadStd}</span></td>
             <td><strong style="color:#059669">${beneficioText}</strong></td>
