@@ -570,6 +570,8 @@ def test_absorber_locales_lee_columnas_reales_de_capturas_bot() -> None:
             db_schema.contactos_maestro,
             db_schema.capturas_bot,
             db_schema.documentos_comerciales,
+            db_schema.cuentas_terceros,
+            db_schema.lotes_caja_chica,
             db_schema.documentos_operativos,
         ],
     )
@@ -593,10 +595,38 @@ def test_absorber_locales_lee_columnas_reales_de_capturas_bot() -> None:
                 actualizada_en=ahora,
             )
         )
+        conn.execute(
+            insert(db_schema.documentos_comerciales).values(
+                documento_id=20,
+                numero="COT-99901",
+                tipo="cotizacion",
+                cliente_nombre="Repuestos Comerciales C.A.",
+                rif="J-40887766-5",
+                creado_en=ahora,
+                actualizado_en=ahora,
+            )
+        )
+        conn.execute(
+            insert(db_schema.documentos_operativos).values(
+                documento_id=30,
+                numero="GAS-99901",
+                token_preview="tok-abs-30",
+                tipo="gasto",
+                contraparte_nombre="Ferreteria Operativa C.A.",
+                rif="J-40776655-4",
+                creado_por="teso@lubrikca.com",
+                creado_en=ahora,
+                actualizado_en=ahora,
+            )
+        )
     svc = ServicioContactos(RepoContactosSQL(eng), engine=eng)
     importados = svc.absorber_locales()
-    assert importados == 1
+    assert importados == 3
     items, total, _ = svc.listar(q="Taller Absorber")
     assert total == 1
     assert items[0].rif_normalizado == "J409988776"
+    _, total_dc, _ = svc.listar(q="Repuestos Comerciales")
+    assert total_dc == 1
+    _, total_op, _ = svc.listar(q="Ferreteria Operativa")
+    assert total_op == 1
 
