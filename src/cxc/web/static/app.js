@@ -4157,6 +4157,9 @@ document.addEventListener("DOMContentLoaded", () => {
             espArr.push("Base: Subtotal sin IVA (calificables)");
         }
         if (r.tope_usd && Number(r.tope_usd) > 0) espArr.push(`Tope: $${Number(r.tope_usd).toFixed(2)}`);
+        if (r.productos && r.productos !== "*") espArr.push(`SKUs: ${r.productos}`);
+        if (r.clientes_aplicables) espArr.push(`Clientes: ${r.clientes_aplicables}`);
+        if (r.ordenes_aplicables) espArr.push(`Órdenes: ${r.ordenes_aplicables}`);
         if (r.tipo_diferencial || r.campos_especiales?.tipo_diferencial) {
             espArr.push(`Dif: ${r.tipo_diferencial || r.campos_especiales.tipo_diferencial}`);
         }
@@ -4391,13 +4394,20 @@ document.addEventListener("DOMContentLoaded", () => {
         setFieldValue("ru-vol-categorias-descuento", r.categorias_descuento || "");
 
         const prodsStr = r.productos || r.campos_especiales?.productos || "";
-        const skus = String(prodsStr).split(",").map(s => s.trim()).filter(Boolean);
+        const skus = String(prodsStr).split(",").map(s => s.trim()).filter(Boolean).filter(s => s !== "*");
         const selProd = document.getElementById("ru-productos");
+        const matchedSkus = new Set();
         if (selProd) {
-            Array.from(selProd.options).forEach(o => { o.selected = skus.includes(o.value); });
+            Array.from(selProd.options).forEach(o => {
+                const hit = skus.includes(o.value);
+                o.selected = hit;
+                if (hit) matchedSkus.add(o.value);
+            });
             const cnt = document.getElementById("ru-productos-count");
             if (cnt) cnt.textContent = String(selProd.selectedOptions.length);
         }
+        const unmatchedSkus = skus.filter(s => !matchedSkus.has(s));
+        setFieldValue("ru-productos-csv", unmatchedSkus.join(", "));
 
         if (tipo === "promocion") {
             const pTipo = r.tipo_beneficio || "producto";
@@ -4426,12 +4436,18 @@ document.addEventListener("DOMContentLoaded", () => {
         }
 
         setFieldValue("ru-segmento-cliente", r.segmento_cliente || "*");
+        setFieldValue("ru-clientes-aplicables", r.clientes_aplicables || "");
+        setFieldValue("ru-ordenes-aplicables", r.ordenes_aplicables || "");
         setFieldValue("ru-tope-usd", r.tope_usd ?? 0);
         setFieldValue("ru-productos-excluidos", r.productos_excluidos || "");
         const chkMora = document.getElementById("ru-exige-sin-mora");
         if (chkMora) chkMora.checked = Boolean(r.exige_sin_mora);
         const chkHuer = document.getElementById("ru-exige-sin-huerfanos");
         if (chkHuer) chkHuer.checked = Boolean(r.exige_sin_huerfanos);
+        const detAv = document.getElementById("ru-detalles-avanzados");
+        if (detAv && (r.clientes_aplicables || r.ordenes_aplicables || Number(r.tope_usd) > 0 || r.productos_excluidos || r.exige_sin_mora || r.exige_sin_huerfanos)) {
+            detAv.open = true;
+        }
 
         if (typeof window.actualizarVisibilidadBeneficioRU === "function") window.actualizarVisibilidadBeneficioRU();
 
@@ -6465,9 +6481,16 @@ document.addEventListener("DOMContentLoaded", () => {
             dias_evaluacion: num("ru-dias-eval", 30),
             filtro_historial: v("ru-filtro-historial", "todas"),
             modo_desempate: v("ru-modo-desempate", "mayor_pct"),
-            productos: Array.from(
-                document.getElementById("ru-productos")?.selectedOptions || []
-            ).map(o => o.value).join(","),
+            productos: (() => {
+                const fromSel = Array.from(
+                    document.getElementById("ru-productos")?.selectedOptions || []
+                ).map(o => o.value.trim()).filter(Boolean);
+                const fromCsv = String(v("ru-productos-csv", ""))
+                    .split(",")
+                    .map(s => s.trim())
+                    .filter(Boolean);
+                return Array.from(new Set([...fromSel, ...fromCsv])).join(",");
+            })(),
             productos_excluidos: v("ru-productos-excluidos", ""),
             regalo_tipo: v("ru-regalo", "solo_uno"),
             modo_escalado: v("ru-modo-escalado", "fijo"),
@@ -6481,6 +6504,8 @@ document.addEventListener("DOMContentLoaded", () => {
             porcentaje_fijo: num("ru-tope", 35),
             dias_credito_max: num("ru-dias-credito", 30),
             segmento_cliente: v("ru-segmento-cliente", "*"),
+            clientes_aplicables: v("ru-clientes-aplicables", ""),
+            ordenes_aplicables: v("ru-ordenes-aplicables", ""),
             exige_sin_mora: v("ru-exige-sin-mora", false),
             exige_sin_huerfanos: v("ru-exige-sin-huerfanos", false),
             tope_usd: num("ru-tope-usd", 0),

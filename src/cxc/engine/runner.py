@@ -49,7 +49,7 @@ logger = logging.getLogger("cxc.engine")
 #
 # Súbela cuando cambie QUÉ se guarda del cálculo, no cuando cambie el
 # monto -- eso ya lo cubren las líneas y la lista.
-VERSION_DESGLOSE_MOTOR = "10"
+VERSION_DESGLOSE_MOTOR = "11"
 
 
 def _huella_de_abonos(vinculaciones: list[Vinculacion], orden: OrdenVenta) -> str:
@@ -449,10 +449,20 @@ class EngineRunner:
             logger.warning("Error al leer historial de volumen del cliente: %s", e)
 
         cliente_es_industrial = False
+        cliente_nombre = ""
         paletas_por_producto: dict[str, Decimal] = {}
+        codigos_por_producto: dict[str, str] = {}
         volumen_por_producto_clasif: dict[str, float] = {}
         try:
+            cli_obj = self._repo.get_cliente(str(orden.cliente_id))
+            if cli_obj is not None and cli_obj.nombre:
+                cliente_nombre = str(cli_obj.nombre)
+        except Exception:
+            pass
+        try:
             for p_cat in self._repo.all_catalogo():
+                if p_cat.codigo:
+                    codigos_por_producto[str(p_cat.producto_id)] = str(p_cat.codigo)
                 if p_cat.unidades_por_paleta > Decimal("0"):
                     paletas_por_producto[str(p_cat.producto_id)] = p_cat.unidades_por_paleta
                     if p_cat.codigo:
@@ -538,9 +548,11 @@ class EngineRunner:
             historial_cliente_lineas=historial_cliente_lineas,
             retencion_iva_fraccion=self._retencion_iva_fraccion(orden.cliente_id),
             cliente_es_industrial=cliente_es_industrial,
+            cliente_nombre=cliente_nombre,
             cliente_tiene_mora=cliente_tiene_mora,
             ordenes_pagadas_ids=ordenes_pagadas_ids,
             paletas_por_producto=paletas_por_producto,
+            codigos_por_producto=codigos_por_producto,
         )
         return inputs
 

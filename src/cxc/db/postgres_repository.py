@@ -1886,6 +1886,8 @@ def _row_to_pronto_pago(r: Any) -> DescuentoProntoPago:
         exige_sin_mora=bool(getattr(r, "exige_sin_mora", False)),
         exige_sin_huerfanos=bool(getattr(r, "exige_sin_huerfanos", False)),
         tope_usd=getattr(r, "tope_usd", None) or Decimal("0"),
+        clientes_aplicables=getattr(r, "clientes_aplicables", "") or "",
+        ordenes_aplicables=getattr(r, "ordenes_aplicables", "") or "",
     )
 
 
@@ -1925,6 +1927,8 @@ def _row_to_volumen(r: Any) -> DescuentoVolumen:
         exige_sin_mora=bool(getattr(r, "exige_sin_mora", False)),
         exige_sin_huerfanos=bool(getattr(r, "exige_sin_huerfanos", False)),
         tope_usd=getattr(r, "tope_usd", None) or Decimal("0"),
+        clientes_aplicables=getattr(r, "clientes_aplicables", "") or "",
+        ordenes_aplicables=getattr(r, "ordenes_aplicables", "") or "",
     )
 
 
@@ -1960,6 +1964,8 @@ def _row_to_recompra(r: Any) -> DescuentoRecompra:
         exige_sin_mora=bool(getattr(r, "exige_sin_mora", False)),
         exige_sin_huerfanos=bool(getattr(r, "exige_sin_huerfanos", False)),
         tope_usd=getattr(r, "tope_usd", None) or Decimal("0"),
+        clientes_aplicables=getattr(r, "clientes_aplicables", "") or "",
+        ordenes_aplicables=getattr(r, "ordenes_aplicables", "") or "",
     )
 
 
@@ -2047,6 +2053,8 @@ def _row_to_producto(r: Any) -> DescuentoProducto:
         exige_sin_mora=bool(getattr(r, "exige_sin_mora", False)),
         exige_sin_huerfanos=bool(getattr(r, "exige_sin_huerfanos", False)),
         tope_usd=getattr(r, "tope_usd", None) or Decimal("0"),
+        clientes_aplicables=getattr(r, "clientes_aplicables", "") or "",
+        ordenes_aplicables=getattr(r, "ordenes_aplicables", "") or "",
     )
 
 
@@ -2103,6 +2111,8 @@ def _row_to_promocion(r: Any) -> PromocionPrimeraCompra:
         exige_sin_mora=bool(getattr(r, "exige_sin_mora", False)),
         exige_sin_huerfanos=bool(getattr(r, "exige_sin_huerfanos", False)),
         tope_usd=getattr(r, "tope_usd", None) or Decimal("0"),
+        clientes_aplicables=getattr(r, "clientes_aplicables", "") or "",
+        ordenes_aplicables=getattr(r, "ordenes_aplicables", "") or "",
     )
 
 

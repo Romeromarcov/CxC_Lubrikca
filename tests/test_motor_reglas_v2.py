@@ -1548,3 +1548,475 @@ def test_contado_total_neto_iva_aplica_si_orden_ves_se_paga_por_neto_ruta_binanc
     assert any(
         "confirmado" in d.descripcion for d in bf.descuentos_detalle if d.origen == "contado"
     )
+
+
+def test_orden_s01544_sku_0915_250_cajas_20pct_ves_usd_y_cuatro_formas_sin_duplicar() -> None:
+    """Caso real S01544: 250 cajas de SKU 0915 (producto_id 1067) nacida en Lista VES ($92.84)
+    con par USD ($60.34):
+    - 20% por producto/volumen gana sobre 12% Sinoco >= 2,000L vía exclusión volumen<->producto.
+    - En Teórico USD también resta ese 20% ($15,085 -> $12,068).
+    - Se suma al Diferencial Cambiario al pagar en USD ($4,642 + $6,500 = $11,142 -> neto $12,068).
+    - Evalúa de forma idéntica y sin duplicar ni dar falsas alertas tanto a precio lleno, metido
+      en precio, como porcentaje, o repartido entre ambos.
+    """
+    from cxc.engine.discounts import calcular_teorico_orden_con_fallback
+    from cxc.engine.facturado_por_debajo import evaluar_facturado_por_debajo
+    from cxc.models import (
+        DescuentoDiferencialCambiario,
+        DescuentoProducto,
+        ExclusionRegla,
+        VentasTeorico,
+    )
+
+    from .reglas_helpers import LISTA_VES
+
+    pr = resolver(
+        {
+            **precios_ambas_listas("1067", ves="92.84", usd="60.34"),
+            **precios_ambas_listas("1099", ves="90.00", usd="58.50"),
+        },
+        {"1067": "11.36", "1099": "11.36"},
+    )
+    regla_0915 = DescuentoProducto(
+        regla_id="PROD_0915_250C_20PCT",
+        productos="0915",  # escrito por código SKU para probar resolución vía catálogo
+        marca="*",
+        categoria="*",
+        min_unidades=Decimal("250"),
+        max_unidades=Decimal("999999"),
+        unidad_medida="CAJAS",
+        porcentaje=Decimal("0.20"),
+        listas_aplicables="*",
+        monedas_aplicables="*",
+        vigencia_desde=date(2026, 1, 1),
+        etiqueta="Volumen Especial SKU 0915",
+    )
+    regla_sinoco_12 = DescuentoVolumen(
+        regla_id="FID_SINOCO_5000L",
+        marca="SINOCO",
+        categoria="*",
+        min_unidades=Decimal("2000"),
+        max_unidades=Decimal("999999"),
+        unidad_medida="LITROS",
+        porcentaje=Decimal("0.12"),
+        vigencia_desde=date(2026, 1, 1),
+        tipo_evaluacion="orden",
+    )
+    excl_vol_prod = ExclusionRegla(
+        regla_tipo_a="volumen",
+        regla_tipo_b="producto",
+        activo=True,
+        modo_resolucion="mayor_monto",
+    )
+    r_dif = DescuentoDiferencialCambiario(
+        regla_id="DIF_35",
+        tipo_diferencial="fijo_35_ves_usd",
+        porcentaje_fijo=Decimal("0.35"),
+        listas_aplicables="LISTAS_VES",
+        vigencia_desde=date(2026, 1, 1),
+        activo=True,
+    )
+
+    # 1) Conteo estricto por SKU: 100 cajas de 0915 + 200 cajas de otro Sinoco NO activa el 20%
+    ord_mix = b.orden("S01543", fecha=date(2026, 11, 15), lista=LISTA_VES, monto_total="27284")
+    bf_mix = calcular_factura(
+        replace(
+            inputs(
+                orden=ord_mix,
+                lineas=[
+                    b.linea(
+                        "LM1",
+                        so_id="S01543",
+                        producto="1067",
+                        marca="SINOCO",
+                        categoria="COMERCIAL",
+                        presentacion_odoo="CAJA",
+                        cantidad="100",
+                        precio="92.84",
+                    ),
+                    b.linea(
+                        "LM2",
+                        so_id="S01543",
+                        producto="1099",
+                        marca="SINOCO",
+                        categoria="COMERCIAL",
+                        presentacion_odoo="CAJA",
+                        cantidad="200",
+                        precio="90.00",
+                    ),
+                ],
+                descuentos_producto=[regla_0915],
+                descuentos_volumen=[regla_sinoco_12],
+                exclusiones=[excl_vol_prod],
+                price_resolver=pr,
+                engine_config=CFG_IVA,
+            ),
+            codigos_por_producto={"1067": "0915", "1099": "0999"},
+        )
+    )
+    origenes_mix = {d.origen for d in bf_mix.descuentos_detalle}
+    assert "producto" not in origenes_mix
+    assert "volumen" in origenes_mix  # cae al 12% general Sinoco (>=2,000L)
+
+    # 2) S01544 con 250 cajas de 0915: verifica Teórico VES y Teórico USD (ambos restan 20%)
+    ord_1544 = b.orden("S01544", fecha=date(2026, 11, 20), lista=LISTA_VES, monto_total="23210")
+    ln_base = b.linea(
+        "L1544",
+        so_id="S01544",
+        producto="1067",
+        marca="SINOCO",
+        categoria="COMERCIAL",
+        presentacion_odoo="CAJA",
+        cantidad="250",
+        precio="92.84",
+        descuento="0",
+    )
+    teo = calcular_teorico_orden_con_fallback(
+        replace(
+            inputs(
+                orden=ord_1544,
+                lineas=[ln_base],
+                descuentos_producto=[regla_0915],
+                descuentos_volumen=[regla_sinoco_12],
+                exclusiones=[excl_vol_prod],
+                price_resolver=pr,
+                engine_config=CFG_IVA,
+            ),
+            codigos_por_producto={"1067": "0915"},
+        )
+    )
+    assert teo["teorico_ves"] == Decimal("23210.00")
+    assert teo["descuentos_teorico_ves"] == Decimal("4642.00")
+    assert teo["teorico_usd"] == Decimal("15085.00")
+    assert teo["descuentos_teorico_usd"] == Decimal("3017.00")
+    assert teo["teorico_usd"] - teo["descuentos_teorico_usd"] == Decimal("12068.00")
+
+    vt_row = VentasTeorico(
+        so_id="S01544",
+        teorico_ves=teo["teorico_ves"],
+        teorico_usd=teo["teorico_usd"],
+        descuentos_teorico_ves=teo["descuentos_teorico_ves"],
+        descuentos_teorico_usd=teo["descuentos_teorico_usd"],
+        lista_ves_id=LISTA_VES,
+        lista_usd_id=LISTA_USD,
+    )
+
+    # Pago de $12,068.00 sin IVA * 1.16 = $13,998.88 USD (100% del neto USD con el 20% restado)
+    variantes = [
+        ("precio_lleno", "92.84", "0"),
+        ("en_precio", "74.272", "0"),
+        ("en_porcentaje", "92.84", "20"),
+        ("mitad_precio_mitad_pct", "83.556", "11.111111"),
+    ]
+    for etiqueta_caso, p_unit, d_pct in variantes:
+        ln_var = b.linea(
+            f"L_{etiqueta_caso}",
+            so_id="S01544",
+            producto="1067",
+            marca="SINOCO",
+            categoria="COMERCIAL",
+            presentacion_odoo="CAJA",
+            cantidad="250",
+            precio=p_unit,
+            descuento=d_pct,
+        )
+        vinc_1544 = b.vinculacion(
+            vinc_id=f"V_{etiqueta_caso}",
+            pago_id=f"P_{etiqueta_caso}",
+            so_id="S01544",
+            monto_aplicado="13998.88",
+            hora=datetime(2026, 11, 21, 10, 0),
+            moneda_abono=Moneda.USD,
+            tipo_tasa_abono=TipoTasa.BCV,
+        )
+        bf_var = calcular_factura(
+            replace(
+                inputs(
+                    orden=ord_1544,
+                    lineas=[ln_var],
+                    abonos=[(vinc_1544, b.metodo(moneda=Moneda.USD, es_contado=True))],
+                    descuentos_producto=[regla_0915],
+                    descuentos_volumen=[regla_sinoco_12],
+                    descuentos_diferencial=[r_dif],
+                    exclusiones=[excl_vol_prod],
+                    price_resolver=pr,
+                    engine_config=CFG_IVA,
+                    fecha_calculo=date(2026, 11, 21),
+                ),
+                codigos_por_producto={"1067": "0915"},
+            )
+        )
+        montos_det = {d.origen: d.monto for d in bf_var.descuentos_detalle}
+        assert bf_var.precio_base_calculado == Decimal("23210.00"), etiqueta_caso
+        assert montos_det.get("producto") == Decimal("4642.00"), etiqueta_caso
+        assert "volumen" not in montos_det, etiqueta_caso
+        assert montos_det.get("bcv_completo") == Decimal("6500.00"), etiqueta_caso
+        assert bf_var.total_descuentos == Decimal("11142.00"), etiqueta_caso
+        assert bf_var.total_motor == Decimal("12068.00"), etiqueta_caso
+
+        alertas = evaluar_facturado_por_debajo(
+            [ord_1544],
+            [ln_var],
+            [vt_row],
+            [],
+            {LISTA_USD},
+            bandejas=[bf_var],
+        )
+        assert alertas == [], f"Falsa alerta en {etiqueta_caso}: {alertas}"
+
+
+def test_duplicacion_accidental_precio_mas_porcentaje_si_se_detecta_como_exceso() -> None:
+    """Si la regla autoriza 20% ($200 sobre $1,000), aplicar 20% en precio O 20% en % O repartido
+    entre ambos (10% + 11.1111%) NO alerta; pero si por error cargan 20% en precio ($80) Y ADEMÁS
+    20% en porcentaje (neto $640 = $360 de rebaja), el motor detecta los $160 de sobre-descuento.
+    """
+    from cxc.engine.facturado_por_debajo import evaluar_facturado_por_debajo
+    from cxc.models import BandejaFacturacion, VentasTeorico
+    from cxc.repositories import InMemoryRepository
+    from cxc.web.app import _detectar_sobre_descuento_vigente, _detectar_sobre_descuentos_batch
+
+    vt = VentasTeorico(
+        so_id="SO_DUP",
+        teorico_ves=Decimal("1000.00"),
+        teorico_usd=Decimal("1000.00"),
+        descuentos_teorico_ves=Decimal("200.00"),
+        descuentos_teorico_usd=Decimal("200.00"),
+        lista_ves_id="5",
+        lista_usd_id="4",
+    )
+    bf = BandejaFacturacion(
+        so_id="SO_DUP",
+        lista_aplicada="4",
+        precio_base_calculado=Decimal("1000.00"),
+        total_descuentos=Decimal("200.00"),
+        total_motor=Decimal("800.00"),
+    )
+    ord_dup = b.orden("SO_DUP", fecha=date(2026, 11, 20), lista="4", monto_total="800")
+
+    # Casos válidos ($200 exactos en precio, en %, o combinados): 0 alertas y 0 sobre-descuento
+    for p_ok, d_ok in [("80", "0"), ("100", "20"), ("90", "11.1111")]:
+        repo_ok = InMemoryRepository()
+        repo_ok.upsert_ordenes([ord_dup])
+        repo_ok.upsert_bandeja(bf)
+        ln_ok = b.linea(
+            "L_OK", so_id="SO_DUP", producto="1", cantidad="10", precio=p_ok, descuento=d_ok
+        )
+        repo_ok.upsert_lineas([ln_ok])
+        assert _detectar_sobre_descuento_vigente(repo_ok, "SO_DUP") is None
+        assert _detectar_sobre_descuentos_batch(repo_ok) == []
+        alertas_ok = evaluar_facturado_por_debajo(
+            [ord_dup], [ln_ok], [vt], [], {"4"}, bandejas=[bf]
+        )
+        assert alertas_ok == []
+
+    # Caso duplicado por error: precio $80 (-20%) + descuento 20% (-$160 adicionales) = $360 > $200
+    repo_mal = InMemoryRepository()
+    repo_mal.upsert_ordenes([ord_dup])
+    repo_mal.upsert_bandeja(bf)
+    ln_mal = b.linea(
+        "L_MAL", so_id="SO_DUP", producto="1", cantidad="10", precio="80", descuento="20"
+    )
+    repo_mal.upsert_lineas([ln_mal])
+
+    sd = _detectar_sobre_descuento_vigente(repo_mal, "SO_DUP")
+    assert sd is not None
+    assert sd.diferencia_usd == Decimal("-160.00")
+    filas_batch = _detectar_sobre_descuentos_batch(repo_mal)
+    assert len(filas_batch) == 1
+    assert filas_batch[0]["diferencia_usd"] == -160.0
+
+    alertas_mal = evaluar_facturado_por_debajo([ord_dup], [ln_mal], [vt], [], {"4"}, bandejas=[bf])
+    assert len(alertas_mal) == 1
+    assert alertas_mal[0].diferencia == Decimal("160.00")
+
+
+def test_filtros_clientes_aplicables_y_ordenes_aplicables_y_constructor_maestro() -> None:
+    """Verifica que cualquier regla pueda restringirse opcionalmente a clientes u órdenes
+    específicas (normalizando '1544' <-> 'S01544') y que el Constructor Maestro las persista.
+    """
+    from unittest.mock import patch
+
+    from fastapi.testclient import TestClient
+
+    from cxc.models import DescuentoProducto
+    from cxc.repositories import InMemoryRepository
+    from cxc.web.app import app
+
+    pr = resolver(precios_ambas_listas("1067", ves="92.84", usd="60.34"))
+    regla_orden = DescuentoProducto(
+        regla_id="PROD_SOLO_1544",
+        productos="1067",
+        min_unidades=Decimal("1"),
+        porcentaje=Decimal("0.20"),
+        vigencia_desde=date(2026, 1, 1),
+        ordenes_aplicables="1544",
+    )
+    ln_a = b.linea("LA", so_id="S01544", producto="1067", cantidad="10", precio="60.34")
+    ln_b = b.linea("LB", so_id="S01545", producto="1067", cantidad="10", precio="60.34")
+
+    bf_hit = calcular_factura(
+        inputs(
+            orden=b.orden("S01544", lista=LISTA_USD, monto_total="603.40"),
+            lineas=[ln_a],
+            descuentos_producto=[regla_orden],
+            price_resolver=pr,
+        )
+    )
+    bf_miss = calcular_factura(
+        inputs(
+            orden=b.orden("S01545", lista=LISTA_USD, monto_total="603.40"),
+            lineas=[ln_b],
+            descuentos_producto=[regla_orden],
+            price_resolver=pr,
+        )
+    )
+    assert bf_hit.total_descuentos == Decimal("120.68")
+    assert bf_miss.total_descuentos == Decimal("0.00")
+
+    regla_cliente = DescuentoProducto(
+        regla_id="PROD_SOLO_CLI",
+        productos="1067",
+        min_unidades=Decimal("1"),
+        porcentaje=Decimal("0.15"),
+        vigencia_desde=date(2026, 1, 1),
+        clientes_aplicables="777, DISTRIBUIDORA NORTE",
+    )
+    bf_cli_id = calcular_factura(
+        inputs(
+            orden=b.orden("S02001", cliente_id="777", lista=LISTA_USD, monto_total="603.40"),
+            lineas=[
+                b.linea("LC1", so_id="S02001", producto="1067", cantidad="10", precio="60.34")
+            ],
+            descuentos_producto=[regla_cliente],
+            price_resolver=pr,
+        )
+    )
+    bf_cli_nom = calcular_factura(
+        replace(
+            inputs(
+                orden=b.orden("S02002", cliente_id="888", lista=LISTA_USD, monto_total="603.40"),
+                lineas=[
+                    b.linea("LC2", so_id="S02002", producto="1067", cantidad="10", precio="60.34")
+                ],
+                descuentos_producto=[regla_cliente],
+                price_resolver=pr,
+            ),
+            cliente_nombre="Inversiones Distribuidora Norte C.A.",
+        )
+    )
+    bf_cli_otro = calcular_factura(
+        replace(
+            inputs(
+                orden=b.orden("S02003", cliente_id="999", lista=LISTA_USD, monto_total="603.40"),
+                lineas=[
+                    b.linea("LC3", so_id="S02003", producto="1067", cantidad="10", precio="60.34")
+                ],
+                descuentos_producto=[regla_cliente],
+                price_resolver=pr,
+            ),
+            cliente_nombre="Lubricantes del Sur C.A.",
+        )
+    )
+    assert bf_cli_id.total_descuentos == Decimal("90.51")
+    assert bf_cli_nom.total_descuentos == Decimal("90.51")
+    assert bf_cli_otro.total_descuentos == Decimal("0.00")
+
+    # Round-trip por API del Constructor Maestro
+    repo = InMemoryRepository()
+    client = TestClient(app)
+    with (
+        patch("cxc.web.app.get_repo", return_value=repo),
+        patch(
+            "cxc.web.app.get_current_user_from_cookie",
+            return_value={"email": "admin@lubrikca.com", "rol": "admin"},
+        ),
+    ):
+        resp = client.post(
+            "/api/config/regla",
+            json={
+                "tipo_regla": "producto",
+                "regla_id": "PROD_CUSTOM_API",
+                "etiqueta": "Negociación Especial",
+                "productos": "0915",
+                "unidad_medida": "CAJAS",
+                "min_unidades": 250,
+                "max_unidades": 999999,
+                "porcentaje": 20,
+                "porcentaje_es_humano": True,
+                "clientes_aplicables": "412",
+                "ordenes_aplicables": "1544",
+                "vigencia_desde": "2026-01-01",
+                "activo": True,
+            },
+        )
+        assert resp.status_code == 200
+        guardadas = client.get("/api/reglas-descuento").json()
+        hit_api = next(r for r in guardadas if r["regla_id"] == "PROD_CUSTOM_API")
+        assert hit_api["clientes_aplicables"] == "412"
+        assert hit_api["ordenes_aplicables"] == "1544"
+
+
+def test_migracion_v4_siembra_regla_0915_exclusion_volumen_producto_y_columnas() -> None:
+    """Verifica que la migración v4 cree las columnas clientes_aplicables/ordenes_aplicables,
+    siembre PROD_0915_250C_20PCT abierta a todos, y registre la exclusión volumen<->producto.
+    """
+    import importlib.util
+    from pathlib import Path
+
+    import sqlalchemy as sa
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    from cxc.db.schema import metadata
+
+    mig_path = (
+        Path(__file__).resolve().parents[1]
+        / "alembic"
+        / "versions"
+        / "c4d6e8f0a2b4_regla_0915_filtros_cliente_orden_y_precio_v4.py"
+    )
+    spec = importlib.util.spec_from_file_location("mig_v4", mig_path)
+    assert spec and spec.loader
+    mig_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig_mod)
+
+    eng = sa.create_engine("sqlite:///:memory:")
+    metadata.create_all(eng)
+    with eng.begin() as conn:
+        ctx = MigrationContext.configure(conn)
+        with Operations.context(ctx):
+            mig_mod.upgrade()
+
+        r0915 = (
+            conn.execute(
+                sa.text(
+                    "SELECT productos, min_unidades, porcentaje, listas_aplicables, "
+                    "monedas_aplicables, clientes_aplicables, ordenes_aplicables, activo "
+                    "FROM descuentos_producto WHERE regla_id = 'PROD_0915_250C_20PCT'"
+                )
+            )
+            .mappings()
+            .one()
+        )
+        assert r0915["productos"] == "1067,0915"
+        assert float(r0915["min_unidades"]) == 250.0
+        assert float(r0915["porcentaje"]) == 0.20
+        assert r0915["listas_aplicables"] == "*"
+        assert r0915["monedas_aplicables"] == "*"
+        assert r0915["clientes_aplicables"] == ""
+        assert r0915["ordenes_aplicables"] == ""
+        assert bool(r0915["activo"]) is True
+
+        excl = (
+            conn.execute(
+                sa.text(
+                    "SELECT modo_resolucion, activo FROM exclusiones "
+                    "WHERE regla_tipo_a = 'volumen' AND regla_tipo_b = 'producto'"
+                )
+            )
+            .mappings()
+            .one()
+        )
+        assert excl["modo_resolucion"] == "mayor_monto"
+        assert bool(excl["activo"]) is True
+
