@@ -1420,6 +1420,79 @@ def _resincronizar_vinculaciones_con_odoo(repo: Any, execute: Any) -> list[dict[
     for v in todas_vincs:
         vincs_por_pago.setdefault(v.pago_id, []).append(v)
 
+    ordenes_verificadas: dict[str, bool] = {}
+
+    def _asegurar_orden_en_espejo(so_id_req: str) -> bool:
+        if not so_id_req:
+            return False
+        if so_id_req in ordenes_verificadas:
+            return ordenes_verificadas[so_id_req]
+        if hasattr(repo, "get_orden") and repo.get_orden(so_id_req) is not None:
+            ordenes_verificadas[so_id_req] = True
+            return True
+        if not hasattr(repo, "upsert_ordenes"):
+            ordenes_verificadas[so_id_req] = False
+            return False
+        try:
+            recs = execute(
+                "sale.order",
+                "search_read",
+                [[["name", "=", so_id_req]]],
+                {
+                    "fields": [
+                        "id",
+                        "name",
+                        "partner_id",
+                        "date_order",
+                        "amount_total",
+                        "pricelist_id",
+                        "invoice_status",
+                        "delivery_status",
+                        "state",
+                    ],
+                    "limit": 1,
+                },
+            )
+            if not recs or not isinstance(recs, list) or not isinstance(recs[0], dict):
+                ordenes_verificadas[so_id_req] = False
+                return False
+            rec = recs[0]
+            p_raw = rec.get("partner_id")
+            pid_ord = p_raw[0] if isinstance(p_raw, list | tuple) and p_raw else p_raw
+            if (
+                pid_ord
+                and hasattr(repo, "get_cliente")
+                and hasattr(repo, "upsert_clientes")
+                and repo.get_cliente(str(pid_ord)) is None
+            ):
+                p_nom = (
+                    str(p_raw[1]).strip()
+                    if isinstance(p_raw, list | tuple) and len(p_raw) > 1
+                    else f"Cliente #{pid_ord}"
+                )
+                repo.upsert_clientes(
+                    [
+                        Cliente(
+                            cliente_id=str(pid_ord),
+                            nombre=p_nom or f"Cliente #{pid_ord}",
+                            vendedor_email="",
+                        )
+                    ]
+                )
+            from cxc.odoo.client import map_orden
+
+            repo.upsert_ordenes([map_orden(rec)])
+            ordenes_verificadas[so_id_req] = True
+            return True
+        except Exception as exc_rec:
+            logger.debug(
+                "No se pudo recuperar orden faltante %s desde Odoo: %s",
+                so_id_req,
+                exc_rec,
+            )
+            ordenes_verificadas[so_id_req] = False
+            return False
+
     # Tasas -- solo se usan si hace falta RECALCULAR los equivalentes
     # congelados de una Vinculación ya CONCILIADO cuyo pago cambió en Odoo
     # (ver más abajo). Se resuelven una sola vez, no por cada Vinculación.
@@ -1659,6 +1732,29 @@ def _resincronizar_vinculaciones_con_odoo(repo: Any, execute: Any) -> list[dict[
         if len(vincs_locales) == 1 and len(so_ids_odoo) == 1:
             v = vincs_locales[0]
             so_id_nuevo = next(iter(so_ids_odoo))
+            if not _asegurar_orden_en_espejo(so_id_nuevo):
+                logger.warning(
+                    "Omitiendo re-apuntado de vinculación %s (%s -> %s): "
+                    "la orden %s no está en el espejo ordenes_venta.",
+                    v.vinc_id,
+                    v.so_id,
+                    so_id_nuevo,
+                    so_id_nuevo,
+                )
+                cambios.append(
+                    {
+                        "pago_id": pago_id,
+                        "so_id_anterior": v.so_id,
+                        "so_id_nuevo": v.so_id,
+                        "requiere_revision_manual": True,
+                        "tipo": "so_id_faltante",
+                        "detalle": (
+                            f"Odoo reconcilió el pago {pago_id} con {so_id_nuevo}, "
+                            "pero esa orden aún no está sincronizada en CxC."
+                        ),
+                    }
+                )
+                continue
             # Pregunta del usuario (2026-08-22): si el pago quedó
             # vinculado localmente (a mano, vía el nuevo botón de editar,
             # o por una sugerencia FIFO) a una orden DISTINTA a la que
@@ -3352,6 +3448,28 @@ def _sincronizar_docs_comerciales_espejo(repo: Any) -> dict[str, int]:
         return {"revisados": 0, "ajustados": 0, "confirmados": 0, "cancelados": 0}
 
 
+def _sincronizar_contactos_maestro_odoo(repo: Any, config_odoo: Any) -> dict[str, int]:
+    """Sincroniza ``res.partner`` de Odoo hacia ``contactos_maestro`` y limpia caché."""
+    engine = getattr(repo, "_engine", None) or _inicio_engine_seguro()
+    if engine is None:
+        return {"creados": 0, "actualizados": 0, "pares_duplicados": 0}
+    try:
+        from cxc.contactos.repositorio import RepoContactosSQL
+        from cxc.contactos.servicio import ServicioContactos
+        from cxc.odoo.directorio import LectorDirectorioOdoo, conectar_lectura
+        from cxc.web.directorio_api import limpiar_cache_directorio
+
+        contactos_odoo = LectorDirectorioOdoo(conectar_lectura(config_odoo)).leer_contactos()
+        svc = ServicioContactos(RepoContactosSQL(engine), engine=engine)
+        stats = svc.sincronizar_desde_odoo(contactos_odoo)
+        importados = svc.absorber_locales()
+        limpiar_cache_directorio()
+        return {**stats, "locales_importados": importados}
+    except Exception as exc:
+        logger.warning("Sincronización contactos_maestro <- Odoo omitida: %s", exc)
+        return {"creados": 0, "actualizados": 0, "pares_duplicados": 0}
+
+
 async def run_sync_in_background():
     """Daemon de sincronización incremental Odoo → Sheets.
 
@@ -3368,6 +3486,7 @@ async def run_sync_in_background():
     # no necesita el ciclo de 5 min -- se sincroniza una vez por día
     # calendario, mismo patrón que _last_daily_recalc_date.
     _last_catalogo_sync_date: date | None = None
+    _ciclos_sync = 0
     while True:
         _lock_ctx = None
         try:
@@ -3469,6 +3588,9 @@ async def run_sync_in_background():
                     # 502 "Application failed to respond" en el servidor.
                     await asyncio.to_thread(recalculate_all_orders)
                 await asyncio.to_thread(_sincronizar_docs_comerciales_espejo, repo)
+                await asyncio.to_thread(
+                    _sincronizar_contactos_maestro_odoo, repo, config.odoo
+                )
                 await asyncio.to_thread(_correr_auditoria_sobre_descuento_diaria, repo)
                 try:
                     n_vig_daemon = await asyncio.to_thread(
@@ -3535,6 +3657,11 @@ async def run_sync_in_background():
                     await asyncio.to_thread(_sincronizar_docs_comerciales_espejo, repo)
                     await asyncio.to_thread(_correr_auditoria_sobre_descuento_diaria, repo)
                     _last_daily_recalc_date = date.today()
+                _ciclos_sync += 1
+                if result.clientes > 0 or _ciclos_sync % 3 == 0:
+                    await asyncio.to_thread(
+                        _sincronizar_contactos_maestro_odoo, repo, config.odoo
+                    )
                 print(f"FastAPI Daemon: Sync completado. {result.total} filas actualizadas.")
                 try:
                     n_vig_inc = await asyncio.to_thread(
@@ -3596,6 +3723,8 @@ async def api_sync_manual(
         _REPORTE_SALDOS_CACHE["timestamp"] = 0.0
         _VENTAS_CACHE["data"] = None
         _VENTAS_CACHE["timestamp"] = 0.0
+
+        await asyncio.to_thread(_sincronizar_contactos_maestro_odoo, repo, config.odoo)
 
         return {
             "status": "ok",

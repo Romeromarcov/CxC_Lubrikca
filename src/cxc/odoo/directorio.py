@@ -279,7 +279,7 @@ def filtrar_contactos(
     clasificacion: str | None = None,
     q: str | None = None,
 ) -> list[ContactoOdoo]:
-    """Filtra por clasificación y texto libre (nombre, RIF, correo, teléfono, vendedor, ref)."""
+    """Filtra por clasificación y texto libre priorizando nombre/RIF sobre vendedor."""
     resultado = list(contactos)
     if clasificacion:
         c = clasificacion.strip().lower()
@@ -294,14 +294,32 @@ def filtrar_contactos(
 
     if q and q.strip():
         buscado = _sin_acentos(q.strip())
-        resultado = [
-            x
-            for x in resultado
-            if buscado
-            in _sin_acentos(
-                f"{x.nombre} {x.rif} {x.email} {x.telefono} {x.ciudad} {x.referencia} {x.vendedor}"
-            )
-        ]
+        q_rif = buscado.upper().replace("-", "").replace(" ", "")
+        tokens = [t for t in buscado.split() if t]
+        rankeados: list[tuple[int, str, ContactoOdoo]] = []
+        for x in resultado:
+            nom_norm = _sin_acentos(x.nombre).strip()
+            rif_compacto = x.rif.upper().replace("-", "").replace(" ", "")
+            contacto_campos = _sin_acentos(f"{x.rif} {x.email} {x.telefono} {x.referencia}")
+            extra_campos = _sin_acentos(f"{x.ciudad} {x.vendedor}")
+            rif_match = bool(q_rif and rif_compacto and q_rif in rif_compacto)
+            if q_rif and rif_compacto and rif_compacto == q_rif:
+                tier = 0
+            elif nom_norm == buscado:
+                tier = 1
+            elif nom_norm.startswith(buscado):
+                tier = 2
+            elif tokens and all(tok in nom_norm for tok in tokens):
+                tier = 3
+            elif rif_match or buscado in contacto_campos:
+                tier = 4
+            elif buscado in extra_campos:
+                tier = 5
+            else:
+                continue
+            rankeados.append((tier, nom_norm, x))
+        rankeados.sort(key=lambda item: (item[0], item[1]))
+        resultado = [item[2] for item in rankeados]
     return resultado
 
 

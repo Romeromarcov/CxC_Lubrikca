@@ -813,6 +813,28 @@ class ServicioContactos:
         c.es_borrador_telegram = False
         actualizado = self.repo.actualizar(c)
         self._recalcular_alertas_duplicados()
+        try:
+            from cxc.web.directorio_api import limpiar_cache_directorio
+
+            limpiar_cache_directorio()
+        except Exception:
+            pass
+        if self._engine is not None and c.odoo_partner_id is not None:
+            try:
+                from cxc.db.postgres_repository import PostgresRepository
+                from cxc.models import Cliente
+
+                PostgresRepository(self._engine).upsert_clientes(
+                    [
+                        Cliente(
+                            cliente_id=str(c.odoo_partner_id),
+                            nombre=c.nombre,
+                            vendedor_email=c.vendedor_email,
+                        )
+                    ]
+                )
+            except Exception:
+                pass
         return self.repo.obtener(contacto_id) or actualizado
 
     def fusionar(

@@ -426,23 +426,80 @@ class ServicioCapturas:
 
     # ── contacto ─────────────────────────────────────────────────────────────
 
+    def _refrescar_cache_y_cliente(
+        self, partner_id: int, nombre: str, vendedor_email: str = ""
+    ) -> None:
+        try:
+            from cxc.web.directorio_api import limpiar_cache_directorio
+
+            limpiar_cache_directorio()
+        except Exception:
+            pass
+        eng = getattr(self._repo, "_engine", None)
+        if eng is not None and nombre:
+            try:
+                from cxc.db.postgres_repository import PostgresRepository
+                from cxc.models import Cliente
+
+                PostgresRepository(eng).upsert_clientes(
+                    [
+                        Cliente(
+                            cliente_id=str(partner_id),
+                            nombre=nombre,
+                            vendedor_email=vendedor_email,
+                        )
+                    ]
+                )
+            except Exception:
+                pass
+
     def _contacto(self, c: Captura, odoo: EscritorOdoo, marca: str) -> tuple[str, dict[str, Any]]:
         p = c.payload
         ub = p.get("ubicacion") or {}
-        pid = odoo.crear_contacto_borrador(
-            {
-                "nombre": p["nombre"],
-                "telefono": p["telefono"],
-                "email": p.get("email"),
-                "direccion": p.get("direccion"),
-                "rif": p.get("rif"),
-                "notas": p.get("notas"),
-                "plus_code": ub.get("plus_code") or p.get("plus_code"),
-                "lat": ub.get("latitud"),
-                "lon": ub.get("longitud"),
-            },
-            marca,
+        datos_c = {
+            "nombre": p["nombre"],
+            "telefono": p["telefono"],
+            "email": p.get("email"),
+            "direccion": p.get("direccion"),
+            "rif": p.get("rif"),
+            "notas": p.get("notas"),
+            "plus_code": ub.get("plus_code") or p.get("plus_code"),
+            "lat": ub.get("latitud"),
+            "lon": ub.get("longitud"),
+        }
+        vendedor_em = str(c.fuente.get("vendedor_email") or "")
+        pid_raw = p.get("partner_odoo_id")
+        pid_sel: int | None = (
+            int(str(pid_raw))
+            if pid_raw not in (None, "", False) and str(pid_raw).isdigit()
+            else None
         )
+        if pid_sel is not None and hasattr(odoo, "leer_partner") and odoo.leer_partner(pid_sel):
+            odoo.actualizar_contacto(pid_sel, datos_c, promover_cliente=False, marca=marca)
+            self._refrescar_cache_y_cliente(pid_sel, str(p["nombre"]), vendedor_em)
+            return f"res.partner:{pid_sel}", {
+                "partner_id": pid_sel,
+                "tipo_contacto": "prospecto",
+                "reutilizado": True,
+            }
+        rif = str(p.get("rif") or "").strip()
+        if rif:
+            ids_rif = odoo.partners_por_rif(rif)
+            if len(ids_rif) > 1:
+                raise _Incompleto(
+                    [f"contacto: el RIF {rif} está en {len(ids_rif)} contactos de Odoo"]
+                )
+            if len(ids_rif) == 1:
+                pid_ex = ids_rif[0]
+                odoo.actualizar_contacto(pid_ex, datos_c, promover_cliente=False, marca=marca)
+                self._refrescar_cache_y_cliente(pid_ex, str(p["nombre"]), vendedor_em)
+                return f"res.partner:{pid_ex}", {
+                    "partner_id": pid_ex,
+                    "tipo_contacto": "prospecto",
+                    "reutilizado": True,
+                }
+        pid = odoo.crear_contacto_borrador(datos_c, marca)
+        self._refrescar_cache_y_cliente(pid, str(p["nombre"]), vendedor_em)
         return f"res.partner:{pid}", {"partner_id": pid, "tipo_contacto": "prospecto"}
 
     def _contacto_editar(
@@ -720,10 +777,27 @@ class ServicioCapturas:
             ) from e
 
     def _proveedor(self, c: Captura, odoo: EscritorOdoo, marca: str) -> tuple[str, dict[str, Any]]:
-        """Crea el proveedor solo si no existe (por RIF o por nombre exacto): nunca duplica."""
+        """Crea el proveedor solo si no existe (por ID, RIF o nombre exacto): nunca duplica."""
         p = c.payload
+        vendedor_em = str(c.fuente.get("vendedor_email") or "")
+        pid_raw = p.get("partner_odoo_id")
+        if (
+            pid_raw not in (None, "", False)
+            and str(pid_raw).isdigit()
+            and hasattr(odoo, "leer_partner")
+            and odoo.leer_partner(int(str(pid_raw))) is not None
+        ):
+            pid_sel = int(str(pid_raw))
+            self._refrescar_cache_y_cliente(pid_sel, str(p["nombre"]), vendedor_em)
+            return f"res.partner:{pid_sel}", {
+                "partner_id": pid_sel,
+                "ya_existia": True,
+                "encontrado_por": "partner_odoo_id",
+                "nota": "El proveedor ya existía en Odoo: no se creó ni se modificó.",
+            }
         propio = odoo.partner_por_marca(marca)  # un reintento tras crearlo nosotros
         if propio is not None:
+            self._refrescar_cache_y_cliente(propio, str(p["nombre"]), vendedor_em)
             return f"res.partner:{propio}", {"partner_id": propio, "ya_existia": False}
         rif, nombre = str(p["rif"]), str(p["nombre"])
         ids = odoo.partners_por_rif(rif)
@@ -737,6 +811,7 @@ class ServicioCapturas:
                     [f"proveedor: hay {len(ids)} contactos llamados «{nombre}» en Odoo"]
                 )
         if ids:
+            self._refrescar_cache_y_cliente(ids[0], nombre, vendedor_em)
             return f"res.partner:{ids[0]}", {
                 "partner_id": ids[0],
                 "ya_existia": True,
@@ -758,6 +833,7 @@ class ServicioCapturas:
             },
             marca,
         )
+        self._refrescar_cache_y_cliente(pid, nombre, vendedor_em)
         return f"res.partner:{pid}", {"partner_id": pid, "ya_existia": False}
 
     def _buscar_proveedor(

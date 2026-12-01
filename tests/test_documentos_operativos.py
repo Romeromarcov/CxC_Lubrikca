@@ -987,3 +987,123 @@ def test_servicio_operativos_exige_interruptor_escritura(monkeypatch: pytest.Mon
     )
     with pytest.raises(OperativoInvalido, match="desactivada"):
         svc.aprobar_y_enviar_a_odoo(doc.documento_id, actor="admin@test")
+
+
+def test_pago_resuelve_cliente_por_pedido_ref_e_ignora_rif_receptor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cxc.capturas.modelos import normalizar_pedido_ref
+
+    assert normalizar_pedido_ref("1342")[:2] == ["S01342", "S1342"]
+    assert "S01342" in normalizar_pedido_ref("#1342")
+    assert "S01342" in normalizar_pedido_ref("SO1342")
+
+    _, _, _, repo_cxc = _montar_entorno(monkeypatch)
+    repo_cxc.upsert_clientes(
+        [Cliente(cliente_id="2144", nombre="FERRETERIA AKIE 2022,C.A.", vendedor_email="v@x.com")]
+    )
+    repo_cxc.upsert_ordenes(
+        [
+            OrdenVenta(
+                so_id="S01342",
+                cliente_id="2144",
+                fecha=date(2026, 11, 28),
+                fecha_entrega=None,
+                monto_total=Decimal("500"),
+                lista_precios="Pago VES Nov 2026",
+                vendedor_email="v@x.com",
+                es_primera_compra=False,
+            )
+        ]
+    )
+
+    # 1) Validación en vivo: quita rif_destino (J-299330094) y resuelve cliente + S01342
+    r_val = client.post(
+        "/api/bots/operativos/validar",
+        headers=BOT,
+        json={
+            "tipo": "pago",
+            "datos": {
+                "monto": "200",
+                "moneda": "VES",
+                "referencia": "998877",
+                "banco": "Banesco",
+                "pedido_ref": "1342",
+                "rif": "J-299330094",
+                "rif_destino": "J-299330094",
+            },
+        },
+    )
+    assert r_val.status_code == 200
+    body_val = r_val.json()
+    assert body_val["datos_normalizados"]["rif"] == ""
+    assert body_val["datos_normalizados"]["pedido_ref"] == "S01342"
+    assert body_val["contraparte_resuelta"]["id"] == 2144
+
+    # 2) ServicioOperativos aproba pago solo con pedido_ref="1342" y rif_destino copiado,
+    # primero desde repo_cxc y también usando fallback partner_de_orden en Odoo.
+    repo_op = RepoOperativosMemoria()
+
+    def _sale_order_search_read(args: list[Any], kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+        return [{"id": 91, "name": "S01342", "partner_id": [2144, "FERRETERIA AKIE 2022,C.A."]}]
+
+    def _partner_read(args: list[Any], kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+        ids = list(args[0]) if args else []
+        return [{"id": int(ids[0]), "name": "FERRETERIA AKIE 2022,C.A.", "vat": "J-50000001-0"}]
+
+    def _partner_search_por_rif_receptor(
+        args: list[Any], kwargs: dict[str, Any]
+    ) -> list[int]:
+        # Si accidentalmente buscara J-299330094, devolvería un contacto distinto (999)
+        dom = args[0] if args else []
+        if any(isinstance(d, list) and d and d[0] == "vat" for d in dom):
+            return [999]
+        return []
+
+    odoo = OdooFalso(
+        sale_order__search_read=_sale_order_search_read,
+        res_partner__read=_partner_read,
+        res_partner__search=_partner_search_por_rif_receptor,
+    )
+    svc = ServicioOperativos(repo_op, lambda: EscritorOdoo(odoo), repo_cxc=repo_cxc)
+
+    doc_local = svc.crear(
+        {
+            "tipo": "pago",
+            "monto": 200,
+            "moneda": "VES",
+            "referencia": "REF-1342-A",
+            "banco": "Banesco",
+            "diario_id": 10,
+            "pedido_ref": "1342",
+            "rif": "J-299330094",
+            "rif_destino": "J-299330094",
+        }
+    )
+    env_local = svc.aprobar_y_enviar_a_odoo(doc_local.documento_id, actor="admin@test")
+    assert env_local.estado == ENVIADO_ODOO
+    assert env_local.partner_odoo_id == 2144
+    assert env_local.contraparte_nombre == "FERRETERIA AKIE 2022,C.A."
+    assert env_local.pedido_ref == "S01342"
+
+    # Ahora sin cliente en repo_cxc: debe caer al fallback escritor.partner_de_orden("1342")
+    svc_fallback = ServicioOperativos(
+        repo_op, lambda: EscritorOdoo(odoo), repo_cxc=InMemoryRepository()
+    )
+    doc_fb = svc_fallback.crear(
+        {
+            "tipo": "pago",
+            "monto": 150,
+            "moneda": "VES",
+            "referencia": "REF-1342-B",
+            "banco": "Banesco",
+            "diario_id": 10,
+            "pedido_ref": "1342",
+            "rif": "J-299330094",
+            "rif_destino": "J-299330094",
+        }
+    )
+    env_fb = svc_fallback.aprobar_y_enviar_a_odoo(doc_fb.documento_id, actor="admin@test")
+    assert env_fb.estado == ENVIADO_ODOO
+    assert env_fb.partner_odoo_id == 2144
+
