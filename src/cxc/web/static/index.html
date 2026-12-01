@@ -1911,6 +1911,7 @@
                                     <label>Productos objetivo / obsequio elegibles <small style="font-weight:400;opacity:.7">(<span id="ru-productos-count">0</span> seleccionados)</small></label>
                                     <input type="text" id="ru-productos-buscar" placeholder="Buscar por nombre o código SKU..." style="margin-bottom:6px">
                                     <select id="ru-productos" multiple style="min-height:95px"></select>
+                                    <input type="text" id="ru-productos-csv" placeholder="O escribe códigos SKU / IDs separados por coma (ej: 0915)" style="margin-top:6px">
                                 </div>
                                 <div class="form-group ru-bloque" data-tipos="promocion" style="flex:1">
                                     <label>Tipo de beneficio en promoción</label>
@@ -2002,9 +2003,19 @@
                         </div>
 
                         <!-- 7. CONDICIONES AVANZADAS DE CARTERA Y TOPES -->
-                        <details class="ru-bloque" data-tipos="contado volumen recompra promocion producto diferencial" style="margin-top:1rem; background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:0.75rem 1rem;">
-                            <summary style="cursor:pointer; font-weight:600; font-size:0.9rem; color:#334155;">🛡️ Opciones avanzadas: Filtros de Cartera, SKUs Excluidos y Tope USD</summary>
-                            <div class="form-group-row" style="margin-top:0.75rem;">
+                        <details id="ru-detalles-avanzados" class="ru-bloque" data-tipos="contado volumen recompra promocion producto diferencial" style="margin-top:1rem; background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:0.75rem 1rem;">
+                            <summary style="cursor:pointer; font-weight:600; font-size:0.9rem; color:#334155;">🛡️ Opciones avanzadas: Clientes / Órdenes Específicas, Cartera, SKUs Excluidos y Tope USD</summary>
+                            <div class="form-group-row ru-bloque" data-tipos="contado volumen recompra promocion producto" style="margin-top:0.75rem;">
+                                <div class="form-group" style="flex:1">
+                                    <label>Clientes específicos <small style="font-weight:400;opacity:.7">(IDs o nombres por coma; vacío = todos)</small></label>
+                                    <input type="text" id="ru-clientes-aplicables" placeholder="Ej: 412, DISTRIBUIDORA XYZ (vacío = cualquiera)">
+                                </div>
+                                <div class="form-group" style="flex:1">
+                                    <label>Órdenes específicas <small style="font-weight:400;opacity:.7">(CSV; vacío = todas)</small></label>
+                                    <input type="text" id="ru-ordenes-aplicables" placeholder="Ej: S01544 o 1544 (vacío = cualquiera)">
+                                </div>
+                            </div>
+                            <div class="form-group-row" style="margin-top:0.5rem;">
                                 <div class="form-group" style="flex:1">
                                     <label>Tope máximo en USD por orden <small style="font-weight:400;opacity:.7">(0 = sin tope)</small></label>
                                     <input type="number" id="ru-tope-usd" step="0.01" min="0" value="0">
@@ -3041,7 +3052,7 @@
             </div>
         </div>
 
-    <script src="/static/app.js?v=20261130_2"></script>
+    <script src="/static/app.js?v=20261201_1"></script>
     <script src="/static/js/ajustes_descuentos_odoo.js?v=20261130_2"></script>
 
         <!-- Detalle de reglas: de qué regla viene cada peso del descuento

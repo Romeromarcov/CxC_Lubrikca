@@ -441,6 +441,8 @@ class DescuentoProntoPago:
     exige_sin_mora: bool = False
     exige_sin_huerfanos: bool = False
     tope_usd: Decimal = Decimal("0")
+    clientes_aplicables: str = ""
+    ordenes_aplicables: str = ""
 
 
 # Legacy Alias for backward compatibility
@@ -495,6 +497,8 @@ class DescuentoVolumen:
     exige_sin_mora: bool = False
     exige_sin_huerfanos: bool = False
     tope_usd: Decimal = Decimal("0")
+    clientes_aplicables: str = ""
+    ordenes_aplicables: str = ""
 
 
 # --- 3.7c PromocionPrimeraCompra (configurable, effective dating) -----------
@@ -548,6 +552,8 @@ class PromocionPrimeraCompra:
     exige_sin_mora: bool = False
     exige_sin_huerfanos: bool = False
     tope_usd: Decimal = Decimal("0")
+    clientes_aplicables: str = ""
+    ordenes_aplicables: str = ""
 
 
 # --- 3.7d DescuentoRecompra (configurable, recompra/recurrencia) -----------
@@ -599,6 +605,8 @@ class DescuentoRecompra:
     exige_sin_mora: bool = False
     exige_sin_huerfanos: bool = False
     tope_usd: Decimal = Decimal("0")
+    clientes_aplicables: str = ""
+    ordenes_aplicables: str = ""
 
 
 # --- 3.7g Fidelización -------------------------------------------------------
@@ -650,6 +658,8 @@ class DescuentoProducto:
     exige_sin_mora: bool = False
     exige_sin_huerfanos: bool = False
     tope_usd: Decimal = Decimal("0")
+    clientes_aplicables: str = ""
+    ordenes_aplicables: str = ""
 
 
 # --- 3.7f DescuentoDiferencialCambiario (configurable, diferencial camb) ----

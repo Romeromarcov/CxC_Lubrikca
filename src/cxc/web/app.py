@@ -3046,12 +3046,14 @@ def _detectar_facturado_por_debajo(repo: Any, dias: int = 60) -> list[dict[str, 
     usd_ids, _ves = get_valid_pricelists_usd_and_ves(repo)
     ordenes = repo.all_ordenes()
     recientes = {o.so_id for o in ordenes if (date.today() - o.fecha).days <= dias}
+    _bandejas_debajo, _ = _insumos_nc_vs_motor_ajustados(repo)
     alertas = evaluar_facturado_por_debajo(
         ordenes,
         repo.all_lineas(),
         repo.all_ventas_teoricos(),
         repo.all_facturas(),
         {str(x) for x in usd_ids},
+        bandejas=_bandejas_debajo,
     )
     existentes = {str(r.get("audit_id")) for r in repo.all_auditoria()}
     ahora = datetime.now().isoformat()
@@ -3154,6 +3156,7 @@ async def get_auditoria_consolidada(monto_minimo: float = 25.0, pct_minimo: floa
                 repo.all_ventas_teoricos(),
                 facturas,
                 {str(x) for x in usd_ids},
+                bandejas=_bandejas_aud,
             )
         ]
         clientes = {c.cliente_id: c.nombre for c in repo.all_clientes()}
@@ -3229,12 +3232,14 @@ async def get_facturado_por_debajo():
     try:
         repo = get_repo()
         usd_ids, _ves = get_valid_pricelists_usd_and_ves(repo)
+        _bandejas_fp, _ = _insumos_nc_vs_motor_ajustados(repo)
         alertas = evaluar_facturado_por_debajo(
             repo.all_ordenes(),
             repo.all_lineas(),
             repo.all_ventas_teoricos(),
             repo.all_facturas(),
             {str(x) for x in usd_ids},
+            bandejas=_bandejas_fp,
         )
     except Exception as e:
         logger.exception("Error en /api/auditoria/facturado-por-debajo")
@@ -12211,6 +12216,8 @@ class ReglaUnificadaRequest(BaseModel):
 
     # --- Dimensión 7: Cartera, segmento, topes y exclusiones ---
     segmento_cliente: str = "*"  # * | comercial | industrial
+    clientes_aplicables: str = ""
+    ordenes_aplicables: str = ""
     exige_sin_mora: bool = False
     exige_sin_huerfanos: bool = False
     tope_usd: float = Field(default=0.0, ge=0, allow_inf_nan=False)
@@ -12327,6 +12334,8 @@ async def post_regla_unificada(req: ReglaUnificadaRequest):
             "ventana_dias_tipo": dias_tipo_norm,
             "productos_excluidos": prod_excl_resueltos,
             "segmento_cliente": (req.segmento_cliente or "*").strip(),
+            "clientes_aplicables": (req.clientes_aplicables or "").strip(),
+            "ordenes_aplicables": (req.ordenes_aplicables or "").strip(),
             "exige_sin_mora": bool(req.exige_sin_mora),
             "exige_sin_huerfanos": bool(req.exige_sin_huerfanos),
             "tope_usd": tope_usd_dec,
@@ -12439,6 +12448,8 @@ async def post_regla_unificada(req: ReglaUnificadaRequest):
                     "ventana_dias_tipo",
                     "productos_excluidos",
                     "segmento_cliente",
+                    "clientes_aplicables",
+                    "ordenes_aplicables",
                     "exige_sin_mora",
                     "exige_sin_huerfanos",
                 )
@@ -12494,6 +12505,8 @@ def _campos_comunes_regla_json(r: Any) -> dict[str, Any]:
         "monto_fijo": float(getattr(r, "monto_fijo", 0) or 0),
         "productos_excluidos": getattr(r, "productos_excluidos", "") or "",
         "segmento_cliente": getattr(r, "segmento_cliente", "*") or "*",
+        "clientes_aplicables": getattr(r, "clientes_aplicables", "") or "",
+        "ordenes_aplicables": getattr(r, "ordenes_aplicables", "") or "",
         "exige_sin_mora": bool(getattr(r, "exige_sin_mora", False)),
         "exige_sin_huerfanos": bool(getattr(r, "exige_sin_huerfanos", False)),
         "tope_usd": float(getattr(r, "tope_usd", 0) or 0),
@@ -15150,6 +15163,10 @@ async def get_auditoria():
         operaciones_conformes = []
         raw_discrepancias = []
         discrepancias_facturas_odoo = []
+        _vt_aud = _si_existe(repo, "all_ventas_teoricos")
+        teoricos_aud_map = {t.so_id: t for t in _vt_aud} if isinstance(_vt_aud, list) else {}
+        _bandejas_aud_adj, _ = _insumos_nc_vs_motor_ajustados(repo)
+        bandejas_aud_map = {bf.so_id: bf for bf in _bandejas_aud_adj}
 
         for o in ordenes:
             if orden_excluida(
@@ -15159,7 +15176,7 @@ async def get_auditoria():
             ):
                 continue
             c_name = clientes_map.get(o.cliente_id, f"Cliente ID: {o.cliente_id}")
-            b = bandeja_map.get(o.so_id)
+            b = bandejas_aud_map.get(o.so_id) or bandeja_map.get(o.so_id)
             so_lines = lines_by_so.get(o.so_id, [])
 
             has_discrepancy = False
@@ -15177,6 +15194,19 @@ async def get_auditoria():
                     and HISTORICAL_PRICE_LIST_START <= o.fecha < HISTORICAL_PRICE_LIST_END_EXCLUSIVE
                 )
             )
+
+            respaldo_motor_orden = (
+                (b.total_descuentos + b.ncs_calculadas + b.diferencial_en_precio)
+                if b is not None
+                else Decimal("0")
+            )
+            vt_o = teoricos_aud_map.get(o.so_id)
+            if vt_o is not None:
+                desc_vt = vt_o.descuentos_teorico_ves if is_ves else vt_o.descuentos_teorico_usd
+                if desc_vt > respaldo_motor_orden:
+                    respaldo_motor_orden = desc_vt
+
+            cand_rebajas_orden: list[dict[str, Any]] = []
 
             # Check 1: Unit prices vs correct official pricelist or Historical List
             for ln in so_lines:
@@ -15220,7 +15250,6 @@ async def get_auditoria():
                     cur_label = pricelist_label
 
                 if price_official is not None and price_order < price_official - Decimal("0.01"):
-                    has_discrepancy = True
                     diff_unit = price_official - price_order
                     diff_monto = float(diff_unit * qty)
                     diff_pct = (
@@ -15231,7 +15260,7 @@ async def get_auditoria():
                         f"{cur_label} (${float(price_official):.2f}) "
                         f"[Entregado: {float(qty_delivered):.0f} und]"
                     )
-                    raw_discrepancias.append(
+                    cand_rebajas_orden.append(
                         {
                             "so_id": o.so_id,
                             "factura_id": o.factura_id or "N/A",
@@ -15249,34 +15278,16 @@ async def get_auditoria():
                     )
 
                 # Check 2: Manual unapproved line discounts
-                #
-                # Descuentos que matchean el patrón conocido de "obsequio
-                # manual" (ver docstring de
-                # ``_es_descuento_manual_patron_obsequio_conocido``) no se
-                # flagean -- son un mecanismo deliberado del negocio, no un
-                # override sin explicar.
                 disc = parse_decimal_safe(ln.get("descuento", "0"))
-                if (
-                    disc > Decimal("0")
-                    and not _es_descuento_manual_patron_obsequio_conocido(
-                        disc, str(ln.get("producto", "")), o.fecha, promos_producto_activas
-                    )
-                    and (
-                        not b
-                        or (
-                            b
-                            and b.total_descuentos == Decimal("0")
-                            and b.ncs_calculadas == Decimal("0")
-                        )
-                    )
+                if disc > Decimal("0") and not _es_descuento_manual_patron_obsequio_conocido(
+                    disc, str(ln.get("producto", "")), o.fecha, promos_producto_activas
                 ):
-                    has_discrepancy = True
                     disc_monto = float((price_order * qty) * (disc / Decimal("100")))
                     detalle_disc = (
                         f"Descuento manual del {float(disc):.1f}% en línea sin regla activa "
                         f"[Entregado: {float(qty_delivered):.0f} und]"
                     )
-                    raw_discrepancias.append(
+                    cand_rebajas_orden.append(
                         {
                             "so_id": o.so_id,
                             "factura_id": o.factura_id or "N/A",
@@ -15292,6 +15303,28 @@ async def get_auditoria():
                             "diferencia_porcentaje": float(disc),
                         }
                     )
+
+            # Unifica descuentos metidos en precio, en porcentaje o en ambos: si la suma está
+            # cubierta por las reglas del motor, no se emiten falsas alertas; si excede (p. ej.
+            # se duplicó en precio + porcentaje), se reporta únicamente el exceso no justificado.
+            remanente_cubierto = respaldo_motor_orden
+            for cand in cand_rebajas_orden:
+                monto_cand = Decimal(str(cand["diferencia_monto"]))
+                if remanente_cubierto >= monto_cand - Decimal("0.05"):
+                    remanente_cubierto = max(Decimal("0"), remanente_cubierto - monto_cand)
+                    continue
+                exceso_cand = monto_cand - remanente_cubierto
+                remanente_cubierto = Decimal("0")
+                if exceso_cand < monto_cand and float(cand["esperado"]) > 0:
+                    cand = {
+                        **cand,
+                        "diferencia_monto": round(float(exceso_cand), 2),
+                        "diferencia_porcentaje": round(
+                            float(exceso_cand) / float(cand["esperado"]) * 100.0, 2
+                        ),
+                    }
+                has_discrepancy = True
+                raw_discrepancias.append(cand)
 
             # Check 3: Sub-facturación / Sobre-facturación / Orden vs Factura
             if o.facturada and o.monto_facturado:
@@ -16317,15 +16350,52 @@ def _get_ventas_sync(
                 )
             descuento_aplicado_orden = desc_orden_odoo_map.get(o.so_id, 0.0)
             descuento_aplicado_factura = desc_factura_odoo_map.get(o.so_id, 0.0)
+            _nace_usd = str(o.lista_precios) in usd_ids_str and not es_historica_map.get(
+                o.so_id, False
+            )
+            bruto_nativo_teorico = usd_bruta_teorica if _nace_usd else ves_bruta_teorica
+            if bruto_nativo_teorico:
+                if _lineas_o and not o.tiene_devolucion:
+                    _bruto_sin_pct_orden = sum(
+                        float(ln.cantidad * ln.precio_unitario)
+                        for ln in _lineas_o
+                        if ln.cantidad > Decimal("0")
+                    )
+                    rebaja_en_precio_orden = max(
+                        0.0, float(bruto_nativo_teorico) - _bruto_sin_pct_orden
+                    )
+                else:
+                    rebaja_en_precio_orden = max(
+                        0.0,
+                        float(bruto_nativo_teorico) - venta_bruta_real - descuento_aplicado_orden,
+                    )
+                rebaja_en_precio_factura = (
+                    max(
+                        0.0,
+                        float(bruto_nativo_teorico)
+                        - total_facturado_antes_impuestos
+                        - descuento_aplicado_factura,
+                    )
+                    if tiene_factura
+                    else 0.0
+                )
+            else:
+                rebaja_en_precio_orden = 0.0
+                rebaja_en_precio_factura = 0.0
+
             audit_orden = auditar_descuento_orden(
                 so_id=o.so_id,
                 motor_total_descuentos=motor_total_descuentos_para_sobre_descuento,
-                odoo_descuento_aplicado=Decimal(str(descuento_aplicado_orden)),
+                odoo_descuento_aplicado=Decimal(
+                    str(round(descuento_aplicado_orden + rebaja_en_precio_orden, 4))
+                ),
             )
             audit_factura = auditar_descuento_factura(
                 so_id=o.so_id,
                 motor_total_descuentos=motor_total_descuentos_para_sobre_descuento,
-                odoo_descuento_factura=Decimal(str(descuento_aplicado_factura)),
+                odoo_descuento_factura=Decimal(
+                    str(round(descuento_aplicado_factura + rebaja_en_precio_factura, 4))
+                ),
             )
             # Tarea 3e/Fase 3: descuento aprobado manualmente desde la
             # Bandeja 1 de Facturación -- ajusta el saldo interno de CxC sin
@@ -16339,71 +16409,32 @@ def _get_ventas_sync(
             base_sistema = total_facturado_neto if tiene_factura else venta_neta_real
             saldo_pendiente_cxc = round(max(0.0, base_sistema - descuento_aplicado_sistema), 2)
 
-            # Fase 6: descuento pendiente por aplicar, DINÁMICO -- se resta
-            # todo lo que ya materializa el descuento que el motor exige,
-            # sin importar por qué mecanismo se formalizó:
-            #   1. Descuento ya aplicado en el DOCUMENTO de referencia --
-            #      la factura si ya existe (es la que manda una vez
-            #      facturado), si no la orden (única referencia disponible
-            #      antes de facturar). NUNCA se suman orden + factura: son
-            #      el mismo descuento visto en dos documentos, no dos
-            #      descuentos distintos.
-            #   2. Notas de crédito ya emitidas (mecanismo alterno para
-            #      materializar el mismo descuento sin editar la línea).
-            #   3. Descuento de sistema ya aprobado (Fase 3, Bandeja 1).
-            # max(0, ...) en cada paso: si Odoo/NC/sistema ya cubren más de
-            # lo que el motor exige, no hay pendiente negativo -- ese exceso
-            # ya se refleja como discrepancia en descuento_validacion_orden/
-            # _factura (validación de que lo aplicado no exceda el cálculo
-            # del motor), no se resta de vuelta aquí.
             aplicado_documento = (
                 descuento_aplicado_factura if tiene_factura else descuento_aplicado_orden
             )
             pendiente_tras_documento = max(0.0, float(motor_total_descuentos) - aplicado_documento)
             pendiente_tras_nc = max(0.0, pendiente_tras_documento - total_nc_aplicada)
-            #   4. Descuento metido DIRECTAMENTE EN EL PRECIO de la factura.
-            #      Es el tercer canal por el que Lubrikca materializa un
-            #      descuento, y el único que Odoo no deja leer: no hay un
-            #      campo que lo declare -- solo se ve comparando el
-            #      subtotal facturado contra el precio de lista.
-            #
-            #      Exigencia del usuario (septiembre 2026): "no dar
-            #      descuentos de más ni de menos, y tener en cuenta los
-            #      descuentos que se hicieron directamente en el precio".
-            #      Sin esto el motor volvía a otorgar por Nota de Crédito
-            #      algo que la factura ya había concedido.
-            #
-            #      Medido antes de este arreglo: 200 órdenes facturadas por
-            #      debajo de su teórico bruto con la rebaja sin declarar,
-            #      28.902,67 en total. En 26 de ellas la rebaja oculta
-            #      COINCIDE con el descuento que el motor quería dar --
-            #      S00457 es el caso desnudo: 410,80 ocultos contra 410,80
-            #      del motor, que es exactamente el 35 % del diferencial
-            #      cambiario. Emitir esa NC le daba el 35 % dos veces.
-            _nace_usd = str(o.lista_precios) in usd_ids_str and not es_historica_map.get(
-                o.so_id, False
-            )
-            bruto_nativo_teorico = usd_bruta_teorica if _nace_usd else ves_bruta_teorica
-            base_facturada_sin_iva = (
-                total_facturado_antes_impuestos if tiene_factura else venta_bruta_real
-            )
             rebaja_en_precio = (
-                max(
-                    0.0,
-                    float(bruto_nativo_teorico) - base_facturada_sin_iva - aplicado_documento,
-                )
-                if bruto_nativo_teorico
-                else 0.0
+                rebaja_en_precio_factura if tiene_factura else rebaja_en_precio_orden
             )
             pendiente_tras_precio = max(0.0, pendiente_tras_nc - rebaja_en_precio)
             descuento_pendiente_aplicar = round(
                 max(0.0, pendiente_tras_precio - descuento_aplicado_sistema), 2
             )
-            # Cuando la rebaja del precio SUPERA lo que el motor justifica,
-            # el excedente no es un descuento neteado: es una venta por
-            # debajo de lista sin regla que la sustente. Se expone aparte
-            # para que se revise, en vez de desaparecer dentro de un max(0).
-            venta_bajo_lista = round(max(0.0, rebaja_en_precio - float(motor_total_descuentos)), 2)
+            # Cuando la rebaja combinada (precio + porcentaje) supera lo que el motor justifica,
+            # el excedente no es un descuento neteado: es una venta por debajo de lista sin regla.
+            venta_bajo_lista = (
+                round(
+                    max(
+                        0.0,
+                        (rebaja_en_precio + aplicado_documento)
+                        - float(motor_total_descuentos_para_sobre_descuento),
+                    ),
+                    2,
+                )
+                if rebaja_en_precio > 0
+                else 0.0
+            )
 
             # Puntos 5-6 (agosto 2026, aprobado por el usuario): nueva columna
             # en la sección de totales de la orden real -- el subtotal REAL
@@ -18414,6 +18445,91 @@ def _motor_total_para_auditar(bandeja: Any) -> Decimal:
     )
 
 
+def _rebaja_en_precio_espejo_por_so(
+    repo: Any,
+    so_ids: set[str] | list[str],
+    bandeja_map: dict[str, Any],
+    espejo_fact: dict[str, Any],
+    desc_factura_map: dict[str, float],
+) -> tuple[dict[str, float], dict[str, float], dict[str, Decimal]]:
+    """Calcula la rebaja implícita en ``price_unit`` (orden y factura) y el techo proyectado."""
+    so_set = set(so_ids)
+    lineas_raw = _si_existe(repo, "all_lineas")
+    lineas_por_so: dict[str, list[Any]] = {}
+    if isinstance(lineas_raw, list):
+        for ln in lineas_raw:
+            if ln.so_id in so_set:
+                lineas_por_so.setdefault(ln.so_id, []).append(ln)
+
+    ordenes_raw = _si_existe(repo, "all_ordenes")
+    ordenes_map: dict[str, Any] = {}
+    if isinstance(ordenes_raw, list):
+        ordenes_map = {o.so_id: o for o in ordenes_raw if o.so_id in so_set}
+    else:
+        for sid in so_set:
+            try:
+                o_single = repo.get_orden(sid)
+                if o_single is not None and hasattr(o_single, "so_id"):
+                    ordenes_map[sid] = o_single
+            except Exception:
+                pass
+
+    vt_raw = _si_existe(repo, "all_ventas_teoricos")
+    vt_map = {t.so_id: t for t in vt_raw if t.so_id in so_set} if isinstance(vt_raw, list) else {}
+
+    vincs_raw = _si_existe(repo, "all_vinculaciones")
+    con_vincs = (
+        {v.so_id for v in vincs_raw if v.so_id in so_set} if isinstance(vincs_raw, list) else None
+    )
+
+    try:
+        usd_ids, _ = get_valid_pricelists_usd_and_ves(repo)
+        usd_set = {str(x) for x in usd_ids}
+    except Exception:
+        usd_set = set()
+
+    fact_antes_imp = espejo_fact.get("facturado_antes_imp", {})
+    rebaja_orden: dict[str, float] = {}
+    rebaja_factura: dict[str, float] = {}
+    techo_proy: dict[str, Decimal] = {}
+
+    for sid in so_set:
+        o_ref = ordenes_map.get(sid)
+        vt_ref = vt_map.get(sid)
+        b_ref = bandeja_map.get(sid)
+        bruto_ref = 0.0
+        if vt_ref is not None and o_ref is not None:
+            es_usd = str(o_ref.lista_precios or "") in usd_set
+            bruto_ref = float(vt_ref.teorico_usd if es_usd else vt_ref.teorico_ves)
+        elif b_ref is not None and b_ref.precio_base_calculado > Decimal("0"):
+            bruto_ref = float(b_ref.precio_base_calculado)
+
+        lns = lineas_por_so.get(sid, [])
+        if bruto_ref > 0 and lns and not bool(getattr(o_ref, "tiene_devolucion", False)):
+            bruto_sin_pct = sum(
+                float(ln.cantidad * ln.precio_unitario) for ln in lns if ln.cantidad > Decimal("0")
+            )
+            rebaja_orden[sid] = max(0.0, bruto_ref - bruto_sin_pct)
+        else:
+            rebaja_orden[sid] = 0.0
+
+        f_sin_imp = float(fact_antes_imp.get(sid, 0.0) or 0.0)
+        if bruto_ref > 0 and f_sin_imp > 0:
+            rebaja_factura[sid] = max(
+                0.0, bruto_ref - f_sin_imp - float(desc_factura_map.get(sid, 0.0) or 0.0)
+            )
+        else:
+            rebaja_factura[sid] = 0.0
+
+        if vt_ref is not None and con_vincs is not None and sid not in con_vincs:
+            techo_proy[sid] = max(
+                vt_ref.descuentos_teorico_ves or Decimal("0"),
+                vt_ref.descuentos_teorico_usd or Decimal("0"),
+            )
+
+    return rebaja_orden, rebaja_factura, techo_proy
+
+
 def _detectar_sobre_descuentos_batch(repo) -> list[dict]:
     """Agosto 2026 -- versión batch (TODAS las órdenes) de
 
@@ -18456,6 +18572,9 @@ def _detectar_sobre_descuentos_batch(repo) -> list[dict]:
         espejo_fact["inv_id_to_so"],
         espejo_fact["inv_usd_ratio_map"],
     )
+    rebaja_orden_map, rebaja_factura_map, techo_proy_map = _rebaja_en_precio_espejo_por_so(
+        repo, so_ids, bandeja_map, espejo_fact, desc_factura_map
+    )
 
     try:
         existing_audit_rows = repo.all_auditoria()
@@ -18465,16 +18584,23 @@ def _detectar_sobre_descuentos_batch(repo) -> list[dict]:
     actuales: list[dict] = []
     for so_id in so_ids:
         bandeja = bandeja_map.get(so_id)
-        motor_total_descuentos = _motor_total_para_auditar(bandeja)
+        motor_total_descuentos = max(
+            _motor_total_para_auditar(bandeja),
+            techo_proy_map.get(so_id, Decimal("0")),
+        )
         audit_orden = auditar_descuento_orden(
             so_id=so_id,
             motor_total_descuentos=motor_total_descuentos,
-            odoo_descuento_aplicado=Decimal(str(desc_orden_map.get(so_id, 0.0))),
+            odoo_descuento_aplicado=Decimal(
+                str(round(desc_orden_map.get(so_id, 0.0) + rebaja_orden_map.get(so_id, 0.0), 4))
+            ),
         )
         audit_factura = auditar_descuento_factura(
             so_id=so_id,
             motor_total_descuentos=motor_total_descuentos,
-            odoo_descuento_factura=Decimal(str(desc_factura_map.get(so_id, 0.0))),
+            odoo_descuento_factura=Decimal(
+                str(round(desc_factura_map.get(so_id, 0.0) + rebaja_factura_map.get(so_id, 0.0), 4))
+            ),
         )
         for ar in (audit_orden, audit_factura):
             if not (ar.enviar_a_bandeja and ar.diferencia_usd < 0):
@@ -18554,16 +18680,31 @@ def _detectar_sobre_descuento_vigente(repo, so_id: str):
         espejo_fact["inv_id_to_so"],
         espejo_fact["inv_usd_ratio_map"],
     )
+    rebaja_orden_map, rebaja_factura_map, techo_proy_map = _rebaja_en_precio_espejo_por_so(
+        repo,
+        {so_id},
+        {so_id: bandeja} if bandeja is not None else {},
+        espejo_fact,
+        desc_factura_map,
+    )
+    motor_total_descuentos = max(
+        motor_total_descuentos,
+        techo_proy_map.get(so_id, Decimal("0")),
+    )
 
     audit_orden = auditar_descuento_orden(
         so_id=so_id,
         motor_total_descuentos=motor_total_descuentos,
-        odoo_descuento_aplicado=Decimal(str(desc_orden_map.get(so_id, 0.0))),
+        odoo_descuento_aplicado=Decimal(
+            str(round(desc_orden_map.get(so_id, 0.0) + rebaja_orden_map.get(so_id, 0.0), 4))
+        ),
     )
     audit_factura = auditar_descuento_factura(
         so_id=so_id,
         motor_total_descuentos=motor_total_descuentos,
-        odoo_descuento_factura=Decimal(str(desc_factura_map.get(so_id, 0.0))),
+        odoo_descuento_factura=Decimal(
+            str(round(desc_factura_map.get(so_id, 0.0) + rebaja_factura_map.get(so_id, 0.0), 4))
+        ),
     )
     # La conjunción de las DOS condiciones vive en el motor, con sus tests: sin
     # ``diferencia_usd < 0`` una orden SUB-descontada bloquearía la aprobación de

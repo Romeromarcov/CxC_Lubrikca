@@ -48,6 +48,7 @@ from .effective_dating import (
     _match_categoria,
     _match_lista,
     _match_marca,
+    _match_producto_codigo,
     _vigente,
     descuento_producto_vigente,
     descuento_vigente,
@@ -174,9 +175,11 @@ class EngineInputs:
     base_con_descuento_de_linea: bool = True
     # Filtros transversales parametrizables de cartera/segmento y empaque Paleta.
     cliente_es_industrial: bool = False
+    cliente_nombre: str = ""
     cliente_tiene_mora: bool = False
     ordenes_pagadas_ids: set[str] = field(default_factory=set)
     paletas_por_producto: dict[str, Decimal] = field(default_factory=dict)
+    codigos_por_producto: dict[str, str] = field(default_factory=dict)
     exclusiones_reglas_orden: list[tuple[str, str]] = field(default_factory=list)
 
     @property
@@ -520,8 +523,45 @@ def _lineas_del_descuento(promos: list[Any], regla_id: str, lineas: list[Any]) -
     ]
 
 
+def _normalizar_token_orden(valor: str) -> str:
+    """Normaliza ``S01544``, ``01544``, ``SO1544`` o ``1544`` al mismo identificador."""
+    s = str(valor or "").strip().upper().lstrip("#").strip()
+    if s.startswith("SO") and s[2:].isdigit():
+        return str(int(s[2:]))
+    if s.startswith("S") and s[1:].isdigit():
+        return str(int(s[1:]))
+    if s.isdigit():
+        return str(int(s))
+    return s
+
+
 def _cumple_filtros_cliente_y_cartera(regla: Any, inp: EngineInputs) -> bool:
-    """Evalúa los filtros transversales de segmento y cartera configurados en la regla."""
+    """Evalúa los filtros transversales de segmento, cliente/orden específica y cartera."""
+    ordenes_raw = (getattr(regla, "ordenes_aplicables", "") or "").strip()
+    if ordenes_raw and ordenes_raw != "*":
+        tokens_ord = [_normalizar_token_orden(x) for x in ordenes_raw.split(",") if x.strip()]
+        if (
+            tokens_ord
+            and "*" not in tokens_ord
+            and _normalizar_token_orden(inp.orden.so_id) not in tokens_ord
+        ):
+            return False
+
+    clientes_raw = (getattr(regla, "clientes_aplicables", "") or "").strip()
+    if clientes_raw and clientes_raw != "*":
+        tokens_cli = [x.strip().upper() for x in clientes_raw.split(",") if x.strip()]
+        if tokens_cli and "*" not in tokens_cli:
+            cid_u = str(inp.orden.cliente_id or "").strip().upper()
+            cnom_u = str(inp.cliente_nombre or "").strip().upper()
+            match_id = cid_u in tokens_cli or (
+                cid_u.isdigit() and any(t.isdigit() and int(t) == int(cid_u) for t in tokens_cli)
+            )
+            match_nom = bool(cnom_u) and any(
+                not t.isdigit() and t in cnom_u for t in tokens_cli
+            )
+            if not (match_id or match_nom):
+                return False
+
     seg = (getattr(regla, "segmento_cliente", "*") or "*").strip().lower()
     if seg == "industrial" and not inp.cliente_es_industrial:
         return False
@@ -2249,7 +2289,12 @@ def _calcular_componentes(
                     (
                         _medir_linea_en_unidad(inp, ln_pr, rp.unidad_medida)
                         for ln_pr in inp.lineas
-                        if _match_marca(rp.marca, ln_pr.resolved_marca)
+                        if _match_producto_codigo(
+                            rp.productos,
+                            ln_pr.producto,
+                            inp.codigos_por_producto.get(str(ln_pr.producto), ""),
+                        )
+                        and _match_marca(rp.marca, ln_pr.resolved_marca)
                         and _match_categoria(
                             rp.categoria,
                             ln_pr.categoria,
@@ -2257,6 +2302,13 @@ def _calcular_componentes(
                             getattr(ln_pr, "subcategoria", ""),
                         )
                         and not _excluida_por_producto(rp.productos_excluidos, ln_pr.producto)
+                        and not (
+                            inp.codigos_por_producto.get(str(ln_pr.producto), "")
+                            and _excluida_por_producto(
+                                rp.productos_excluidos,
+                                inp.codigos_por_producto.get(str(ln_pr.producto), ""),
+                            )
+                        )
                     ),
                     Decimal("0"),
                 )
@@ -2279,6 +2331,7 @@ def _calcular_componentes(
                 subcategoria=getattr(ln, "subcategoria", ""),
                 valid_ves=inp.valid_ves or None,
                 valid_usd=inp.valid_usd or None,
+                codigo_catalogo=inp.codigos_por_producto.get(str(ln.producto), ""),
             )
             if d_prod is not None:
                 if getattr(d_prod, "aplica_a", "linea") == "subtotal":
@@ -2637,16 +2690,31 @@ def _calcular_componentes(
                         else vincs
                     )
                     target = precio_target_usd or Decimal("0")
-                    if contado_para_brecha > Decimal("0") and target > Decimal("0"):
+                    hay_otros_desc_usd = (
+                        nc + pct_recompra + contado_para_brecha + volumen_desc + producto_desc
+                    ) > Decimal("0")
+                    if hay_otros_desc_usd and target > Decimal("0"):
                         try:
+                            inp_usd_dif = (
+                                inp
+                                if contado_para_brecha > Decimal("0")
+                                else replace(inp, descuentos=[])
+                            )
                             comp_usd_dif = _calcular_componentes(
-                                inp, lista_usd_name, pura_bcv=False, ignorar_pago_previo=True
+                                inp_usd_dif,
+                                lista_usd_name,
+                                pura_bcv=False,
+                                ignorar_pago_previo=True,
                             )
                             val_usd_dif = _aplicar_exclusiones(
                                 {
                                     "primera_compra": comp_usd_dif.nc,
                                     "recurrencia": comp_usd_dif.pct_recompra,
-                                    "contado": comp_usd_dif.contado_proy,
+                                    "contado": (
+                                        comp_usd_dif.contado_proy
+                                        if contado_para_brecha > Decimal("0")
+                                        else Decimal("0")
+                                    ),
                                     "volumen": comp_usd_dif.volumen,
                                     "producto": comp_usd_dif.producto,
                                 },
@@ -2679,19 +2747,36 @@ def _calcular_componentes(
                     )
                     otros_desc_pre = sum(val_pre_dif.values(), Decimal("0"))
                     pagado_en_factura = valor_pagado_bcv_usd(vincs_pagado) / factor_iva
-                    precio_real_orden = sum(
+                    precio_real_neto_orden = sum(
                         (
                             _cantidad_efectiva(inp, ln)
                             * ln.precio_unitario
-                            * _factor_descuento_de_linea(inp, ln)
+                            * (
+                                Decimal("1")
+                                if ln.descuento <= 0 or _es_linea_obsequio_aplicada(ln)
+                                else Decimal("1") - ln.descuento / Decimal("100")
+                            )
                             for ln in inp.lineas
                         ),
                         Decimal("0"),
                     )
                     # Sin líneas con precio propio no hay con qué medir la brecha:
                     # "no sé" no es "cero", así que manda el precio de lista.
-                    base_brecha = precio_real_orden if precio_real_orden > 0 else precio_base
-                    brecha = max(Decimal("0"), base_brecha - otros_desc_pre - pagado_en_factura)
+                    if precio_real_neto_orden > Decimal("0"):
+                        base_brecha = precio_real_neto_orden
+                        descuento_ya_en_orden = max(
+                            Decimal("0"), precio_base - precio_real_neto_orden
+                        )
+                        otros_desc_pendientes_brecha = max(
+                            Decimal("0"), otros_desc_pre - descuento_ya_en_orden
+                        )
+                    else:
+                        base_brecha = precio_base
+                        otros_desc_pendientes_brecha = otros_desc_pre
+                    brecha = max(
+                        Decimal("0"),
+                        base_brecha - otros_desc_pendientes_brecha - pagado_en_factura,
+                    )
                     diferencial_cambiario = _aplicar_tope_regla(
                         regla_max, min(techo, brecha) * cobertura
                     )
@@ -3025,7 +3110,29 @@ def calcular_teorico_orden_con_fallback(inp: EngineInputs) -> dict[str, Any]:
 
 def calcular_factura(inp: EngineInputs) -> BandejaFacturacion:
     """Calcula la fila de BandejaFacturacion para una orden (cierre híbrido)."""
-    inp = _con_pista_por_precio(inp)
+    inp_pista = _con_pista_por_precio(inp)
+    if inp_pista.base_con_descuento_de_linea and any(
+        ln.descuento > Decimal("0") and not _es_linea_obsequio_aplicada(ln)
+        for ln in inp_pista.lineas
+    ):
+        bruto_inp = replace(inp_pista, base_con_descuento_de_linea=False)
+        bf_bruto = calcular_factura(bruto_inp)
+        desc_no_dif_bruto = bf_bruto.ncs_calculadas + sum(
+            (d.monto for d in bf_bruto.descuentos_detalle if d.origen != "bcv_completo"),
+            Decimal("0"),
+        )
+        if desc_no_dif_bruto > Decimal("0"):
+            pura_chk = es_ruta_bcv_pura([v for v, _ in inp_pista.abonos])
+            lista_chk = _determinar_lista(inp_pista, pura_chk)
+            precio_con_pct = sum(
+                (_precio_linea(inp_pista, ln, lista_chk) for ln in inp_pista.lineas),
+                Decimal("0"),
+            )
+            rebaja_pct_lista = bf_bruto.precio_base_calculado - precio_con_pct
+            if Decimal("0") < rebaja_pct_lista <= desc_no_dif_bruto + Decimal("0.05"):
+                return bf_bruto
+
+    inp = inp_pista
     cfg = inp.engine_config
     vincs = [v for v, _ in inp.abonos]
     for v in vincs:

@@ -18,8 +18,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Any
 
-from ..models import Factura, LineaOrden, OrdenVenta, VentasTeorico
+from ..models import BandejaFacturacion, Factura, LineaOrden, OrdenVenta, VentasTeorico
 
 ORDEN_MENOR_QUE_LISTA = "orden_menor_que_lista"
 FACTURA_MENOR_QUE_ORDEN = "factura_menor_que_orden"
@@ -65,11 +66,14 @@ def evaluar_facturado_por_debajo(
     teoricos: list[VentasTeorico],
     facturas: list[Factura],
     listas_usd: set[str],
+    *,
+    bandejas: list[BandejaFacturacion] | None = None,
 ) -> list[AlertaFacturadoPorDebajo]:
     lineas_por_so: dict[str, list[LineaOrden]] = {}
     for ln in lineas:
         lineas_por_so.setdefault(ln.so_id, []).append(ln)
     teorico_por_so = {t.so_id: t for t in teoricos}
+    bandeja_por_so: dict[str, Any] = {b.so_id: b for b in (bandejas or [])}
     facturado_por_so: dict[str, Decimal] = {}
     consolidadas: set[str] = set()
     for f in facturas:
@@ -98,13 +102,22 @@ def evaluar_facturado_por_debajo(
         if t is not None:
             usd = str(o.lista_precios) in listas_usd
             usa_fallback = t.usa_fallback_usd if usd else t.usa_fallback_ves
-            esperado = t.teorico_usd if usd else t.teorico_ves
+            esperado_lista = t.teorico_usd if usd else t.teorico_ves
+            desc_teorico = t.descuentos_teorico_usd if usd else t.descuentos_teorico_ves
+            bf = bandeja_por_so.get(o.so_id)
+            desc_motor_bf = (
+                (bf.total_descuentos + bf.ncs_calculadas + bf.diferencial_en_precio)
+                if bf is not None
+                else Decimal("0")
+            )
+            respaldo_motor = max(Decimal("0"), desc_teorico, desc_motor_bf)
+            esperado = max(Decimal("0"), esperado_lista - respaldo_motor)
             diferencia = esperado - real_orden
             if (
                 not usa_fallback
-                and esperado > 0
+                and esperado_lista > 0
                 and diferencia > TOLERANCIA_ABSOLUTA
-                and diferencia > esperado * TOLERANCIA_LISTA
+                and diferencia > esperado_lista * TOLERANCIA_LISTA
             ):
                 descuento_linea = (bruto - real_orden) / bruto
                 causa = (
@@ -119,10 +132,13 @@ def evaluar_facturado_por_debajo(
                         esperado=esperado,
                         real=real_orden,
                         diferencia=diferencia,
-                        pct=diferencia / esperado,
+                        pct=diferencia / esperado_lista,
                         detalle=(
-                            f"La orden vale {real_orden:,.2f} y la lista da {esperado:,.2f} "
-                            f"(sin IVA): {causa}."
+                            f"La orden vale {real_orden:,.2f} y el neto esperado da "
+                            f"{esperado:,.2f} (sin IVA): {causa}."
+                            if respaldo_motor > Decimal("0")
+                            else f"La orden vale {real_orden:,.2f} y la lista da "
+                            f"{esperado_lista:,.2f} (sin IVA): {causa}."
                         ),
                     )
                 )

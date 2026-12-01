@@ -309,14 +309,22 @@ def regla_recurrencia_vigente(
     )
 
 
-def _match_producto_codigo(regla_productos: str, producto: str) -> bool:
+def _match_producto_codigo(
+    regla_productos: str, producto: str, codigo_catalogo: str = ""
+) -> bool:
     if not regla_productos or regla_productos == "*":
         return True
-    if not producto:
+    if not producto and not codigo_catalogo:
         return False
     codigos = [p.strip().upper() for p in str(regla_productos).split(",") if p.strip()]
-    prod_u = str(producto).strip().upper()
-    return "*" in codigos or prod_u in codigos or any(c in prod_u for c in codigos)
+    if "*" in codigos:
+        return True
+    candidatos = [
+        str(x).strip().upper()
+        for x in (producto, codigo_catalogo)
+        if str(x or "").strip()
+    ]
+    return any(cand in codigos or any(c in cand for c in codigos) for cand in candidatos)
 
 
 def descuento_producto_vigente(
@@ -332,6 +340,7 @@ def descuento_producto_vigente(
     subcategoria: str = "",
     valid_ves: list[str] | None = None,
     valid_usd: list[str] | None = None,
+    codigo_catalogo: str = "",
 ) -> DescuentoProducto | None:
     """Regla de descuento por producto específico (SKU/código) vigente.
 
@@ -340,9 +349,13 @@ def descuento_producto_vigente(
     """
     candidatas = []
     for r in reglas:
-        if not _match_producto_codigo(r.productos, producto):
+        if not _match_producto_codigo(r.productos, producto, codigo_catalogo):
             continue
         if _excluida_por_producto(getattr(r, "productos_excluidos", ""), producto):
+            continue
+        if codigo_catalogo and _excluida_por_producto(
+            getattr(r, "productos_excluidos", ""), codigo_catalogo
+        ):
             continue
         if not _match_marca(r.marca, marca):
             continue

@@ -312,6 +312,8 @@ descuentos_pronto_pago = Table(
     Column("exige_sin_mora", Boolean, nullable=False, server_default="false"),
     Column("exige_sin_huerfanos", Boolean, nullable=False, server_default="false"),
     Column("tope_usd", MONEY, nullable=False, server_default="0"),
+    Column("clientes_aplicables", String, nullable=False, server_default=""),
+    Column("ordenes_aplicables", String, nullable=False, server_default=""),
 )
 
 # --- 3.7_vol DescuentosVolumen (config) --------------------------------------
@@ -365,6 +367,8 @@ descuentos_volumen = Table(
     Column("exige_sin_mora", Boolean, nullable=False, server_default="false"),
     Column("exige_sin_huerfanos", Boolean, nullable=False, server_default="false"),
     Column("tope_usd", MONEY, nullable=False, server_default="0"),
+    Column("clientes_aplicables", String, nullable=False, server_default=""),
+    Column("ordenes_aplicables", String, nullable=False, server_default=""),
 )
 
 # --- 3.7c PromocionPrimeraCompra (config) ------------------------------------
@@ -431,6 +435,8 @@ promocion_primera_compra = Table(
     Column("exige_sin_mora", Boolean, nullable=False, server_default="false"),
     Column("exige_sin_huerfanos", Boolean, nullable=False, server_default="false"),
     Column("tope_usd", MONEY, nullable=False, server_default="0"),
+    Column("clientes_aplicables", String, nullable=False, server_default=""),
+    Column("ordenes_aplicables", String, nullable=False, server_default=""),
 )
 
 # --- 3.7d DescuentoRecompra (config) -----------------------------------------
@@ -482,6 +488,8 @@ descuentos_recompra = Table(
     Column("exige_sin_mora", Boolean, nullable=False, server_default="false"),
     Column("exige_sin_huerfanos", Boolean, nullable=False, server_default="false"),
     Column("tope_usd", MONEY, nullable=False, server_default="0"),
+    Column("clientes_aplicables", String, nullable=False, server_default=""),
+    Column("ordenes_aplicables", String, nullable=False, server_default=""),
 )
 
 # --- 3.7e DescuentoProducto (config) -----------------------------------------
@@ -529,6 +537,8 @@ descuentos_producto = Table(
     Column("exige_sin_mora", Boolean, nullable=False, server_default="false"),
     Column("exige_sin_huerfanos", Boolean, nullable=False, server_default="false"),
     Column("tope_usd", MONEY, nullable=False, server_default="0"),
+    Column("clientes_aplicables", String, nullable=False, server_default=""),
+    Column("ordenes_aplicables", String, nullable=False, server_default=""),
 )
 
 # --- 3.7f DescuentoDiferencialCambiario (config) -----------------------------
