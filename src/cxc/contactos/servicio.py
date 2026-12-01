@@ -388,9 +388,13 @@ class ServicioContactos:
                 ).all()
                 for r in rows_cap:
                     cap_id = int(r.captura_id)
-                    p = json.loads(r.payload_json or "{}") if r.payload_json else {}
-                    res = json.loads(r.resultado_json or "{}") if r.resultado_json else {}
-                    fuente = json.loads(r.fuente_json or "{}") if r.fuente_json else {}
+                    m = r._mapping
+                    raw_p = m.get("payload") if "payload" in m else m.get("payload_json")
+                    raw_res = m.get("resultado") if "resultado" in m else m.get("resultado_json")
+                    raw_f = m.get("fuente") if "fuente" in m else m.get("fuente_json")
+                    p = json.loads(raw_p or "{}") if raw_p else {}
+                    res = json.loads(raw_res or "{}") if raw_res else {}
+                    fuente = json.loads(raw_f or "{}") if raw_f else {}
                     nom = str(
                         p.get("nombre") or p.get("cliente") or p.get("proveedor") or ""
                     ).strip()
