@@ -552,3 +552,51 @@ def test_repo_contactos_sql_sqlite_y_postgres_ci() -> None:
                     schema.contactos_maestro.c.rif_normalizado == "J999000661"
                 )
             )
+
+
+def test_absorber_locales_lee_columnas_reales_de_capturas_bot() -> None:
+    """``absorber_locales`` lee ``payload``, ``resultado`` y ``fuente`` en ``capturas_bot``."""
+    import json
+    from datetime import datetime
+
+    from sqlalchemy import create_engine, insert
+
+    from cxc.db import schema as db_schema
+
+    eng = create_engine("sqlite:///:memory:")
+    db_schema.metadata.create_all(
+        eng,
+        tables=[
+            db_schema.contactos_maestro,
+            db_schema.capturas_bot,
+            db_schema.documentos_comerciales,
+            db_schema.documentos_operativos,
+        ],
+    )
+    ahora = datetime.now()
+    with eng.begin() as conn:
+        conn.execute(
+            insert(db_schema.capturas_bot).values(
+                captura_id=10,
+                kind="contacto",
+                idempotency_key="abs-1",
+                estado="PENDIENTE",
+                payload=json.dumps({"nombre": "Taller Absorber C.A.", "rif": "J-40998877-6"}),
+                fuente=json.dumps({"vendedor_email": "rep@lubrikca.com"}),
+                resultado=json.dumps({}),
+                auto=False,
+                incompleto="[]",
+                odoo_ref="",
+                error="",
+                intentos=0,
+                creada_en=ahora,
+                actualizada_en=ahora,
+            )
+        )
+    svc = ServicioContactos(RepoContactosSQL(eng), engine=eng)
+    importados = svc.absorber_locales()
+    assert importados == 1
+    items, total, _ = svc.listar(q="Taller Absorber")
+    assert total == 1
+    assert items[0].rif_normalizado == "J409988776"
+

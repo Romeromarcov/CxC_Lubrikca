@@ -1889,8 +1889,9 @@ def _guardar_auditoria_de_cambios(repo: Any, cambios: list[dict[str, Any]]) -> N
                 "timestamp_audit": ahora.isoformat(),
             }
         )
+    audit_rows_unicos = list({str(row["audit_id"]): row for row in audit_rows}.values())
     try:
-        repo.append_auditoria_rows(audit_rows)
+        repo.append_auditoria_rows(audit_rows_unicos)
     except Exception as e_aud:
         logger.warning("Error guardando auditoría de re-vinculación por Odoo: %s", e_aud)
 

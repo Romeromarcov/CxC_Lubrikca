@@ -254,3 +254,70 @@ def test_sincronizar_contactos_maestro_odoo_upsert_y_limpia_cache(
     assert stats["locales_importados"] == 0
     assert calls["cache"] == 1
 
+
+def test_resincronizar_vinculaciones_deduplica_audit_id_por_pago() -> None:
+    """Varios ``so_id`` sin tasa para el mismo ``pago_id`` no duplican ``audit_id`` en el batch."""
+    from unittest.mock import patch
+
+    from cxc.web.app import _resincronizar_vinculaciones_con_odoo
+
+    from . import builders as b
+
+    class _RepoConAuditoria(InMemoryRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self.auditorias_guardadas: list[list[dict]] = []
+
+        def append_auditoria_rows(self, rows: list[dict]) -> None:
+            self.auditorias_guardadas.append(list(rows))
+
+    repo = _RepoConAuditoria()
+    repo.upsert_clientes([b.cliente("10")])
+    repo.upsert_ordenes([b.orden("SO_A", cliente_id="10"), b.orden("SO_B", cliente_id="10")])
+    repo.add_metodo_pago(b.metodo("1", moneda=Moneda.VES, es_contado=True))
+    repo.upsert_pagos(
+        [
+            b.pago(
+                "156",
+                cliente_id="10",
+                monto="1000",
+                moneda=Moneda.VES,
+                metodo_id="1",
+            )
+        ]
+    )
+    for idx, so in enumerate(("SO_A", "SO_B"), start=1):
+        repo.add_vinculacion(
+            b.vinculacion(
+                f"V_{idx}",
+                pago_id="156",
+                so_id=so,
+                monto_aplicado="500",
+                moneda_abono=Moneda.VES,
+                tipo_tasa_abono=TipoTasa.BCV,
+                hora=datetime(2026, 4, 21, 10, 0),
+            )
+        )
+
+    def exec_ok(model: str, method: str, args: list, kwargs: dict) -> list:
+        return []
+
+    with patch(
+        "cxc.web.app.get_live_pagos_conciliados",
+        return_value=[
+            {
+                "pago_id": "156",
+                "monto_original": 1000.0,
+                "moneda": "VES",
+                "fecha_pago": "2026-04-21",
+                "so_ids": ["SO_A"],
+            }
+        ],
+    ):
+        _resincronizar_vinculaciones_con_odoo(repo, exec_ok)
+
+    assert len(repo.auditorias_guardadas) == 1
+    ids = [str(r["audit_id"]) for r in repo.auditorias_guardadas[0]]
+    assert len(ids) == len(set(ids))
+
+
