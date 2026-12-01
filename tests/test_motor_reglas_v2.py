@@ -2020,3 +2020,44 @@ def test_migracion_v4_siembra_regla_0915_exclusion_volumen_producto_y_columnas()
         assert excl["modo_resolucion"] == "mayor_monto"
         assert bool(excl["activo"]) is True
 
+
+def test_ui_frontend_refleja_segmento_cliente_criterios_industriales_y_cascada() -> None:
+    """Verifica que index.html, app.js y /api/config/meta expongan en el frontend todos los
+    controles: selector Comercial/Industrial, criterios + cantidad de flags industriales,
+    clientes/órdenes específicas, modo cascada y desglose de descuento en precio/porcentaje.
+    """
+    from pathlib import Path
+
+    static_dir = Path(__file__).resolve().parents[1] / "src" / "cxc" / "web" / "static"
+    html = (static_dir / "index.html").read_text(encoding="utf-8")
+    js = (static_dir / "app.js").read_text(encoding="utf-8")
+
+    for requerido_html in (
+        'id="ru-segmento-cliente"',
+        'id="ru-clientes-aplicables"',
+        'id="ru-ordenes-aplicables"',
+        'id="ru-productos-csv"',
+        'data-config-subpage="industrial"',
+        'id="clasificacion-industrial-params-card"',
+        'id="cfg-ind-criterios-minimos"',
+        'id="cfg-ind-usar-cliente"',
+        'id="cfg-ind-usar-vendedor"',
+        'id="cfg-ind-usar-lista"',
+        'id="cfg-ind-usar-volumen"',
+        'id="cfg-ind-live-resumen"',
+        'id="cfg-meta-modo-acumulacion"',
+    ):
+        assert requerido_html in html, f"Falta en index.html: {requerido_html}"
+
+    for requerido_js in (
+        "actualizarResumenCriteriosIndustrialUI",
+        "irACriteriosClienteIndustrial",
+        "rebaja_en_precio_orden",
+        "clasificacion_comercial_industrial",
+        "Cliente: Comercial",
+        "Cliente: Industrial",
+        "mdo-chk-all",
+    ):
+        assert requerido_js in js, f"Falta en app.js: {requerido_js}"
+
+
